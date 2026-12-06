@@ -4215,7 +4215,8 @@ def remind_due(me: Me, machine: Me, project: str, say) -> None:
 
 
 def waiting_list(me: Me, project: str, which: str = "all") -> list[dict]:
-    """What waits in this session's boxes, without consuming anything (no receipt): the backlog."""
+    """What waits in this session's boxes, on every service they read, without consuming anything (no receipt): the
+    backlog."""
     store = Store(me.local)
     out = []
     for box in boxes_of(me, which):
@@ -4243,14 +4244,20 @@ def waiting_list(me: Me, project: str, which: str = "all") -> list[dict]:
                             "rights": rights_of(peers, peer), "kind": (p or {}).get("kind", "?"),
                             "subject": (p or {}).get("subject", "(does not verify: it will be rejected)"),
                             "reply_expected": bool((p or {}).get("reply_expected")), "size": e.get("size")})
-        gw = gw_of(box)
-        if gw:
+        listed = set()
+        for gw in reading_gateways(box):  # every service the reading pass takes from (fetch_new), not the main one only:
+            # what it announces as backlog on a second service is listed here, so that it can be processed or purged
             r = gw.list(box, soft=True)
+            if r.get("_error") is not None:
+                print(f"mmbox: gateway {gw.url} unreachable ({r.get('error')}): what waits there is not listed", file=sys.stderr)
             now_ms = r.get("now_ms") or int(time.time() * 1000)
             for e in r.get("entries", []):
                 peer = peers.get(e.get("from"))
                 if not peer or rights_of(peers, peer) is None or peer.get("revoked_at"):
                     continue
+                msg_id = str((e.get("env") or {}).get("id") or e["entry"])
+                if msg_id in listed:
+                    continue  # a copy sent again through another service: one message, taken once
                 try:
                     p = open_envelope(box, peer, e.get("env") or {})
                 except (ValueError, KeyError, TypeError):
@@ -4261,15 +4268,22 @@ def waiting_list(me: Me, project: str, which: str = "all") -> list[dict]:
                     age = max(age, (store.server_now() - parse_iso(since)).total_seconds())
                 if age > RECEIPT_TTL_S:
                     continue
-                out.append({"id": str((e.get("env") or {}).get("id") or e["entry"]), "box": box_kind(box),
+                listed.add(msg_id)
+                out.append({"id": msg_id, "box": box_kind(box),
                             "profile": box.local.profile, "peer": peer["alias"], "peer_id": e["from"], "user": peer["user"],
                             "label": peer["label"], "stored_at": iso(store.server_now() - dt.timedelta(seconds=age)),
                             "age_s": round(age), "stale": age > EXPIRE_S,
                             "state": "being taken" if e.get("taken") else "waiting", "rights": rights_of(peers, peer),
                             "kind": (p or {}).get("kind", "?"),
                             "subject": (p or {}).get("subject", "(does not verify: it will be rejected)"),
-                            "reply_expected": bool((p or {}).get("reply_expected")), "size": None, "via": "gateway"})
+                            "reply_expected": bool((p or {}).get("reply_expected")), "size": None, "via": "gateway",
+                            "gateway": gw.url})
     return sorted(out, key=lambda r: r["stored_at"])
+
+
+def several_services(me: Me, which: str = "all") -> bool:
+    """Whether a box this session reads is read on more than one service."""
+    return any(len(reading_gateways(b)) > 1 for b in boxes_of(me, which))
 
 
 def parse_when(s: str) -> dt.datetime:
@@ -4308,7 +4322,8 @@ def select_waiting(rows: list[dict], a) -> list[dict]:
     return rows
 
 
-def print_waiting(rows: list[dict], as_json: bool) -> None:
+def print_waiting(rows: list[dict], as_json: bool, several: bool = False) -> None:
+    """`several`: the boxes listed read more than one service, so each row says which one holds it."""
     if as_json:
         print(json.dumps(rows, ensure_ascii=False, indent=1))
         return
@@ -4318,7 +4333,8 @@ def print_waiting(rows: list[dict], as_json: bool) -> None:
     for r in rows:
         print(f"{r['id']}  [{r['box']} box]  {r['age_s'] / 3600:6.1f} h{'  STALE' if r['stale'] else ''}  from {r['peer']} "
               f"({r['user']}, {r['label']}) [{r['rights']}]  {r['kind']}: {r['subject']}"
-              + ("  (reply expected)" if r["reply_expected"] else "") + ("  (being taken)" if r["state"] != "waiting" else ""))
+              + ("  (reply expected)" if r["reply_expected"] else "") + ("  (being taken)" if r["state"] != "waiting" else "")
+              + (f"  (on {r['gateway']})" if several and r.get("gateway") else ""))
     n = sum(r["stale"] for r in rows)
     print(f"{len(rows)} message(s), {n} older than {EXPIRE_S / 3600:g} h")
 
@@ -4615,7 +4631,7 @@ def cmd_start(a, local: Local):
         if rows:
             print(f"BACKLOG: {len(rows)} message(s) older than {EXPIRE_S / 3600:g} h. Ask the user: process them, purge "
                   f"them, or choose one by one (skill mmbox-start).")
-            print_waiting(rows, False)
+            print_waiting(rows, False, several_services(me))
         else:
             print(f"BACKLOG: no message older than {EXPIRE_S / 3600:g} h")
     else:
@@ -5985,14 +6001,14 @@ def cmd_backlog(a, local: Local):
     project = me.project(a.project)
     rows = select_waiting(waiting_list(me, project, a.box), a)
     if a.bcmd == "list":
-        print_waiting(rows, a.json)
+        print_waiting(rows, a.json, several_services(me, a.box))
         return
     if not (a.ids or a.all or a.stale or a.older_than or a.newer_than or a.after or a.before or a.peer):
         die("say which messages: ids, --all, --stale, --older-than, --newer-than, --after, --before or --peer")
     if a.ids and (missing := set(a.ids) - {r["id"] for r in rows}):
         print(f"not waiting any more (or not in these boxes): {', '.join(sorted(missing))}")
     if a.dry_run or not rows:
-        print_waiting(rows, a.json)
+        print_waiting(rows, a.json, several_services(me, a.box))
         return
     items = []
     for box in boxes_of(me, a.box):
