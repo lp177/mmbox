@@ -6669,7 +6669,7 @@ def link_handle(me: Me, pid: str, peer: dict, p: dict, project: str) -> None:
         rtts = probe_all(common)
         scores = {u: rtts[u] + theirs[u] for u in common if rtts.get(u) is not None}
         if not scores:
-            link_set(me, pid, {"url": None, "how": "no shared service reachable from both sides"})
+            link_set(me, pid, {"url": None, "how": "no shared service reachable from both sides", "negotiated_at": time.time()})
             send_payload(me, pid, peer, project, "link: none", f"{me.label}: no service we both reach.", "link", None, False,
                          extra={"link": {"op": "none", "nonce": L.get("nonce"),
                                          "gateways": [{"url": u, "rtt_ms": r} for u, r in probe_all(mine).items()]}})
@@ -6691,7 +6691,7 @@ def link_handle(me: Me, pid: str, peer: dict, p: dict, project: str) -> None:
     elif op == "none":
         if isinstance(L.get("gateways"), list):
             peer_services(me, pid, peer, [g.get("url") for g in L["gateways"] if isinstance(g, dict)])
-        link_set(me, pid, {"url": None, "how": "no shared service reachable from both sides"})
+        link_set(me, pid, {"url": None, "how": "no shared service reachable from both sides", "negotiated_at": time.time()})
 
 
 def link_watch(me: Me, pid: str, peer: dict, project: str, used: Gateway | None, failed: list) -> None:
@@ -6779,7 +6779,8 @@ def cmd_link(a, local: Local):
             f"{u} {'%.0f ms' % r if r is not None else 'unreachable'}{presence_text(seen.get(u))}" for u, r in rtts.items()) or "none"))
         if rec.get("url") or rec.get("how"):
             print(f"  negotiated: {rec.get('url') or '-'}" + (f" ({rec['score_ms']} ms both ways)" if rec.get("score_ms") else "")
-                  + f" · {rec.get('how', '')} · {int(time.time() - float(rec.get('negotiated_at') or rec.get('at') or time.time()))} s ago")
+                  + f" · {rec.get('how', '')}"  # a record older than `negotiated_at` only knows its last request (`at`)
+                  + (f" · {int(time.time() - float(rec['negotiated_at']))} s ago" if rec.get("negotiated_at") else ""))
         print(f"  sends now through: {best.url if best else 'no service: messages wait in the queue'}"
               + ("" if "link" in (q.get("caps") or []) else " · its client does not negotiate links (older)"))
 
