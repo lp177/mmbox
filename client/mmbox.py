@@ -884,10 +884,13 @@ class Gateway:
                 self._known = features_known(self.url)
         return self._features or getattr(self, "_known", None) or set()
 
-    def call(self, me: "Me", path: str, body: dict, soft: bool = False, timeout: float | None = None):
+    def call(self, me: "Me", path: str, body: dict, soft: bool = False, timeout: float | None = None,
+             tries: int = 3):
+        """One signed request, tried again (`tries` times in all) when the service is busy, the network fails,
+        the clock was just learnt or the service forgot this identity."""
         timeout = timeout or CALL_TIMEOUT[0]
         raw = json.dumps(body, ensure_ascii=False).encode()
-        for attempt in range(3):
+        for attempt in range(tries):
             ts, nonce = str(int(time.time() + self.skew)), secrets.token_hex(16)
             msg = "\n".join(["mmbox/2", "POST", "/v1" + path, ts, nonce, hashlib.sha256(raw).hexdigest()]).encode()
             headers = {"Content-Type": "application/json", "User-Agent": UA, "X-Mmbox-Id": me.id, "X-Mmbox-Ts": ts,
@@ -902,19 +905,19 @@ class Gateway:
                     why = json.loads(data or b"{}").get("error", "")
                 except ValueError:
                     why = ""
-                if e.code in (502, 503, 504) and attempt < 2:
+                if e.code in (502, 503, 504) and attempt < tries - 1:
                     time.sleep(1 + attempt * 2)
                     continue
-                if e.code == 401 and "skew" in why and attempt < 2:
+                if e.code == 401 and "skew" in why and attempt < tries - 1:
                     continue  # the clock was just learnt from the Date header: try again
-                if e.code == 401 and "unknown identity" in why and path != "/card" and attempt < 2:
+                if e.code == 401 and "unknown identity" in why and path != "/card" and attempt < tries - 1:
                     gw_sync(me, force=True)  # idle too long, the gateway forgot it: card and links again
                     continue
                 if soft:
                     return {"_error": e.code, "error": why}
                 die(f"gateway {path}: HTTP {e.code} {why}")
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-                if attempt < 2:
+                if attempt < tries - 1:
                     time.sleep(1 + attempt * 2)
                     continue
                 if soft:
@@ -1137,14 +1140,22 @@ def shared_urls(me: "Me", peer: dict) -> list[str]:
 
 # ---------------------------------------------------------------- the link to each peer: measured, negotiated
 # Before each send the services both sides are on are measured from here with one TCP handshake each (cached
-# LINK_PROBE_TTL_S): the link negotiated with that peer is kept while it stays good, otherwise the fastest one now
-# (ties drawn at random); a service that fails is skipped and the next one tried. Two agents negotiate their link with
-# `link` messages: one proposes the services it reaches with its round trips, the other adds its own and picks the
-# lowest sum (ties at random); both keep it, for the whole computer (machine box's links.json). It is negotiated
-# again after a network error, an unusual round trip, or a better service showing up.
+# LINK_PROBE_TTL_S), and each one's table of active boxes says where the peer's computer shows itself now: a round
+# trip from here says nothing of what the peer reaches, and a service keeps accepting messages for a box that no
+# longer reads it. So a send only goes through a service the peer's computer reads now, when the tables tell (where
+# one of its boxes has a listener; without any, where it was heard last). Among those, the link negotiated with that
+# peer is kept unless it got unusually slow, otherwise the fastest one from here (ties drawn at random); a service
+# that fails is skipped and the next one tried, but never one the peer does not read while it reads another: the
+# message then waits in the queue. Two agents negotiate their link with `link` messages: one proposes the services it
+# reaches with its round trips, the other adds its own and picks the lowest sum (ties at random); both keep it, for
+# the whole computer (machine box's links.json). It is negotiated again after a network error, an unusual round trip,
+# a send that left it, or a clearly faster service showing up (LINK_REFRESH_S after the last negotiation at least).
 LINK_PROBE_TTL_S = float(os.environ.get("MMBOX_LINK_PROBE_TTL_S", "10"))
 LINK_RENEGOTIATE_S = 300  # at most one negotiation every 5 min per peer
+LINK_REFRESH_S = 3600  # a faster service from here alone asks for a new negotiation this long after the last one
+LINK_SEEN_SLACK_S = 600  # heard on a service this much later than on another: the peer's computer left the first
 _PROBES: dict[str, tuple[float, float | None]] = {}
+_BOXES: dict[tuple, tuple[float, dict | None]] = {}  # (identity, service) -> (kept until, its table of active boxes)
 
 
 def probe(url: str) -> float | None:
@@ -1210,17 +1221,78 @@ def tie_pick(scores: dict) -> str:
     return secrets.choice(sorted(u for u, v in scores.items() if v <= best * 1.05 + 2))  # a tie: drawn at random
 
 
+def unusual_rtt(now_ms, was_ms) -> bool:
+    """A round trip far above the one the link had when it was negotiated: over 3 x, and 150 ms more at least."""
+    return isinstance(now_ms, (int, float)) and isinstance(was_ms, (int, float)) and now_ms > max(3 * was_ms, was_ms + 150)
+
+
+def service_boxes(me: "Me", url: str) -> dict | None:
+    """A service's table of active boxes as this identity may read it (itself, its peers, their sessions), by id.
+    None when nothing is known: it keeps no table (an older gateway), or does not answer (one try, 5 s). Kept
+    LINK_PROBE_TTL_S; a minute when it did not answer, so that a slow service never holds every send."""
+    key = (me.id, url.rstrip("/"))
+    hit = _BOXES.get(key)
+    if hit and time.monotonic() < hit[0]:
+        return hit[1]
+    g, rows = gateway(url), None
+    if answers(g.url) and "boxes" in g.features():
+        r = g.call(me, "/boxes", {}, soft=True, timeout=5, tries=1) or {}
+        if r.get("ok"):
+            rows = {b["id"]: b for b in r.get("boxes") or [] if isinstance(b, dict) and b.get("id")}
+    _BOXES[key] = (time.monotonic() + (LINK_PROBE_TTL_S if rows is not None else 60), rows)
+    return rows
+
+
+def peer_presence(me: "Me", peer: dict, urls: list) -> dict:
+    """Where the peer's computer shows itself now, per service whose table of active boxes can be read: (one of its
+    boxes has a listener there, seconds since one was last heard there or None when the table holds none of them).
+    Its computer: its machine box (the peer itself, or the box that introduced it) and every box of that one, as our
+    peers and the service's verified `machine` say. Any of them tells what that computer reaches: its boxes are all
+    read by the same listeners, over the same network."""
+    root = peer.get("introduced_by") or peer["id"]
+    mates = {root, peer["id"]} | {i for i, q in peers_load(me.local).items() if q.get("introduced_by") == root}
+    out = {}
+    for u in urls:
+        rows = service_boxes(me, u)
+        if rows is None:
+            continue
+        its = [b for i, b in rows.items() if i in mates or (b.get("machine") == root and b.get("machine_ok"))]
+        out[u] = (any(b.get("listening") for b in its), min((float(b.get("idle_s") or 0) for b in its), default=None))
+    return out
+
+
+def peer_reads(me: "Me", peer: dict, urls: list) -> set:
+    """Among these services, those the peer's computer reads now, as far as their tables tell: where one of its boxes
+    has a listener; without any listener, where it was heard last (within LINK_SEEN_SLACK_S of the most recent).
+    Empty: nothing is known (it shows itself nowhere, older gateways), or nothing to choose (one service, or a box of
+    this computer, which reaches what we reach)."""
+    if len(urls) < 2 or peer.get("local_profile"):
+        return set()
+    seen = peer_presence(me, peer, urls)
+    listening = {u for u, (on, _) in seen.items() if on}
+    if listening:
+        return listening
+    heard = {u: s for u, (_, s) in seen.items() if s is not None}
+    return {u for u, s in heard.items() if s <= min(heard.values()) + LINK_SEEN_SLACK_S}
+
+
 def best_gateway(me: "Me", peer: dict, exclude: set | None = None) -> Gateway | None:
-    """The service to send to `peer` through: among those both are on, the negotiated link while it stays good
-    (no more than 1.5 x the fastest + 30 ms), otherwise the fastest now."""
-    shared = [u for u in shared_urls(me, peer) if u not in (exclude or set())]
-    if len(shared) <= 1:
-        return gateway(shared[0]) if shared else None
-    alive = {u: r for u, r in probe_all(shared).items() if r is not None}
+    """The service to send to `peer` through, among those both are on (but `exclude`, tried already): only one its
+    computer reads now when the services' tables tell (peer_reads), however fast another answers from here; among
+    them the negotiated link unless it got unusually slow, otherwise the fastest from here. None when none is left:
+    the message waits in the queue rather than on a service the peer does not read."""
+    every = shared_urls(me, peer)
+    left = [u for u in every if u not in (exclude or set())]
+    if len(every) <= 1 or not left:
+        return gateway(left[0]) if left else None
+    reads = peer_reads(me, peer, every)
+    left = [u for u in left if not reads or u in reads]
+    alive = {u: r for u, r in probe_all(left).items() if r is not None}
     if not alive:
-        return gateway(shared[0])  # no handshake answered: the main one is tried anyway
-    pref = (links_load(me).get(peer["id"]) or {}).get("url")
-    if pref in alive and alive[pref] <= min(alive.values()) * 1.5 + 30:
+        return gateway(left[0]) if left else None  # no handshake answered: the first one is tried anyway
+    rec = links_load(me).get(peer["id"]) or {}
+    pref = rec.get("url")
+    if pref in alive and not unusual_rtt(alive[pref], rec.get("mine_ms")):
         return gateway(pref)
     return gateway(tie_pick(alive))
 
@@ -6603,7 +6675,8 @@ def link_handle(me: Me, pid: str, peer: dict, p: dict, project: str) -> None:
                                          "gateways": [{"url": u, "rtt_ms": r} for u, r in probe_all(mine).items()]}})
             return
         url = tie_pick(scores)
-        link_set(me, pid, {"url": url, "score_ms": round(scores[url], 1), "mine_ms": rtts[url], "how": "negotiated (asked by the peer)"})
+        link_set(me, pid, {"url": url, "score_ms": round(scores[url], 1), "mine_ms": rtts[url], "how": "negotiated (asked by the peer)",
+                           "negotiated_at": time.time()})
         send_payload(me, pid, peer, project, "link: choose", f"{me.label}: our link is {url} ({scores[url]:.0f} ms both ways).",
                      "link", None, False, extra={"link": {"op": "choose", "nonce": L.get("nonce"), "url": url,
                                                           "score_ms": round(scores[url], 1), "proposer_ms": theirs[url],
@@ -6614,7 +6687,7 @@ def link_handle(me: Me, pid: str, peer: dict, p: dict, project: str) -> None:
             peer_services(me, pid, peer, L["services"])
         if url in mine and url in peer_urls(peer):
             link_set(me, pid, {"url": url, "score_ms": L.get("score_ms"), "mine_ms": L.get("proposer_ms"),
-                               "how": "negotiated (asked by us)"})
+                               "how": "negotiated (asked by us)", "negotiated_at": time.time()})
     elif op == "none":
         if isinstance(L.get("gateways"), list):
             peer_services(me, pid, peer, [g.get("url") for g in L["gateways"] if isinstance(g, dict)])
@@ -6622,9 +6695,11 @@ def link_handle(me: Me, pid: str, peer: dict, p: dict, project: str) -> None:
 
 
 def link_watch(me: Me, pid: str, peer: dict, project: str, used: Gateway | None, failed: list) -> None:
-    """After a send: negotiate the link again when a service failed, when the negotiated one is unusually slow, or
-    when another shared service is clearly faster (rate-limited by link_propose)."""
-    if len(shared_urls(me, peer)) < 2:
+    """After a send: negotiate the link again when a service failed, when the send left the negotiated one (the peer
+    does not read it now, or it got unusually slow), or when another service the peer reads is clearly faster from
+    here, LINK_REFRESH_S after the last negotiation at least (rate-limited by link_propose)."""
+    shared = shared_urls(me, peer)
+    if len(shared) < 2:
         return
     rec = links_load(me).get(pid) or {}
     if failed:
@@ -6634,11 +6709,31 @@ def link_watch(me: Me, pid: str, peer: dict, project: str, used: Gateway | None,
         return
     now_rtt = (_PROBES.get(used.url) or (0, None))[1]
     if rec.get("url") and rec["url"] != used.url:
-        link_propose(me, pid, peer, project, f"{used.url} answers faster than the negotiated {rec['url']}")
+        link_propose(me, pid, peer, project, f"sent through {used.url}, not the negotiated {rec['url']}")
     elif not rec.get("url"):
         link_propose(me, pid, peer, project, "no link negotiated yet")
-    elif now_rtt is not None and isinstance(rec.get("mine_ms"), (int, float)) and now_rtt > max(3 * rec["mine_ms"], rec["mine_ms"] + 150):
+    elif unusual_rtt(now_rtt, rec.get("mine_ms")):
         link_propose(me, pid, peer, project, f"unusual round trip on {used.url}: {now_rtt:.0f} ms (was {rec['mine_ms']:.0f})")
+    elif now_rtt is not None and time.time() - max(float(rec.get("negotiated_at") or 0), float(rec.get("asked_at") or 0)) > LINK_REFRESH_S:
+        reads = peer_reads(me, peer, shared)  # the fastest from here is not the best link: only a new negotiation tells
+        fast = {u: r for u in shared if u != used.url and (not reads or u in reads)
+                and (r := (_PROBES.get(u) or (0, None))[1]) is not None and r * 1.5 + 30 < now_rtt}
+        if fast:
+            u = min(fast, key=fast.get)
+            link_propose(me, pid, peer, project, f"{u} answers faster from here ({fast[u]:.0f} ms) than the negotiated "
+                                                 f"{used.url} ({now_rtt:.0f} ms)")
+
+
+def presence_text(seen: tuple | None) -> str:
+    """For `link status`: what a service's table of active boxes says of the peer's computer."""
+    if seen is None:
+        return ""
+    on, idle = seen
+    if on:
+        return " (its computer listens there)"
+    if idle is None:
+        return " (its computer is not heard there)"
+    return f" (its computer was heard there {idle:.0f} s ago)" if idle < 120 else f" (its computer was heard there {idle / 60:.0f} min ago)"
 
 
 def remote_targets(me: Me) -> dict:
@@ -6679,11 +6774,12 @@ def cmd_link(a, local: Local):
         rec = links.get(pid) or {}
         rtts = probe_all(shared) if shared else {}
         best = best_gateway(me, q) if shared else None
-        print(f"- {q['alias']} ({pid}): shared services: " + (", ".join(f"{u} {'%.0f ms' % r if r is not None else 'unreachable'}"
-                                                                        for u, r in rtts.items()) or "none"))
+        seen = peer_presence(me, q, shared) if len(shared) > 1 and not q.get("local_profile") else {}
+        print(f"- {q['alias']} ({pid}): shared services: " + (", ".join(
+            f"{u} {'%.0f ms' % r if r is not None else 'unreachable'}{presence_text(seen.get(u))}" for u, r in rtts.items()) or "none"))
         if rec.get("url") or rec.get("how"):
             print(f"  negotiated: {rec.get('url') or '-'}" + (f" ({rec['score_ms']} ms both ways)" if rec.get("score_ms") else "")
-                  + f" · {rec.get('how', '')} · {int(time.time() - float(rec.get('at') or time.time()))} s ago")
+                  + f" · {rec.get('how', '')} · {int(time.time() - float(rec.get('negotiated_at') or rec.get('at') or time.time()))} s ago")
         print(f"  sends now through: {best.url if best else 'no service: messages wait in the queue'}"
               + ("" if "link" in (q.get("caps") or []) else " · its client does not negotiate links (older)"))
 
