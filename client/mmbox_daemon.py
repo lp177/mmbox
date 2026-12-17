@@ -775,6 +775,7 @@ def sort_machine_box(y, waiting, st) -> list:
         for e in (gw.list(y, soft=True).get("entries") or []):
             by_entry[(gw.url, e.get("entry"))] = e.get("env") or {}
     keep, groups = [], {}
+    store, ypeers = M.Store(y.local), M.peers_load(y.local)
     for w in waiting:
         try:
             p = M.open_envelope(y, w["peer"], by_entry.get((w.get("gw"), w.get("entry"))) or {})
@@ -782,8 +783,15 @@ def sort_machine_box(y, waiting, st) -> list:
             keep.append(w)
             continue
         k = M.message_project(p) if p.get("kind") != "forward" else (p.get("forwarded") or {}).get("project")
+        who = M.person_of(ypeers, w["peer"]) if p.get("kind") != "forward" and p.get("kind") not in M.TOOL_KINDS else None
+        if who and (M.rights_of(ypeers, w["peer"]) or "ask") != "archive":
+            # a machine of a person: only what its scope covers goes on; the rest is refused here, unread by any agent
+            allowed, k, why = M.scope_verdict(y.conf, who[1], p)
+            if not allowed:
+                if M.refuse_waiting(y, store, y.conf.get("project") or "", w, p, who, k, why):
+                    log("daemon", f"refused {w['msg_id']} from {w['peer'].get('alias')} ({who[0]}): {why}; its sender is told")
+                continue
         (groups.setdefault(k, []) if k else keep).append(w)
-    store, ypeers = M.Store(y.local), M.peers_load(y.local)
     for k, ws in groups.items():
         pb = M.ensure_project_box(y, k, y.conf.get("project") or "")
         ypeers = ypeers if pb and pb.id in ypeers else M.peers_load(y.local)
@@ -839,8 +847,20 @@ def act_on(y, key, waiting, st) -> None:
     b = butler_me()
     store = M.Store(y.local)
     ypeers = M.peers_load(y.local)
-    rights = rights_by_msg(y, ypeers, [w for w in waiting if w["msg_id"] in fresh])
+    persons: dict = {}
+    rights = rights_by_msg(y, ypeers, [w for w in waiting if w["msg_id"] in fresh], persons)
     for w in waiting:
+        # a person's request is work on a project that person reaches: done by a session of that project, never by the
+        # butler's agent (it works on the whole computer), unless the user opened the computer itself to that person
+        who = persons.get(w["msg_id"])
+        if w["msg_id"] in fresh and who and not M.box_in_scope(who[1], b.conf if b else {"role": "butler"}):
+            claims[w["msg_id"]] = {"at": time.time(), "box": y.id, "action": "left"}
+            rights[w["msg_id"]] = None
+            ask_operator(f"{w['msg_id']} waits in {y.label}: a request of {who[1].get('name') or who[0]} (person "
+                         f"`{who[0]}`), and no session of its project could be started for it. I do not take a "
+                         f"person's request myself (this person does not reach the computer itself). It stays "
+                         f"there: open a session of that project, it will take it.")
+            continue
         if w["msg_id"] in fresh and rights.get(w["msg_id"]) != "execute":
             claims[w["msg_id"]] = {"at": time.time(), "box": y.id, "action": "left"}
             ask_operator(f"{w['msg_id']} waits in {y.label} (from {w['peer'].get('alias')}, rights "
@@ -864,22 +884,29 @@ def act_on(y, key, waiting, st) -> None:
         log("daemon", f"took {len(done)} message(s) of {y.label}: its agent decides")
 
 
-def rights_by_msg(y, ypeers, waiting) -> dict:
-    """msg id -> the rights its sender has here: the original sender's for what was put in a project box."""
+def rights_by_msg(y, ypeers, waiting, persons: dict | None = None) -> dict:
+    """msg id -> the rights its sender has here: the original sender's for what was put in a project box. `persons`
+    is filled with msg id -> (person id, record) for what a person's machine sent (mmbox.py, people)."""
     envs = {}
     for gw in M.reading_gateways(y):
         for e in (gw.list(y, soft=True).get("entries") or []):
             envs[(gw.url, e.get("entry"))] = e.get("env") or {}
-    out = {}
+    out, every = {}, None
     for w in waiting:
         r = M.rights_of(ypeers, w["peer"]) or "ask"
+        who = M.person_of(ypeers, w["peer"])
         try:
             p = M.open_envelope(y, w["peer"], envs.get((w.get("gw"), w.get("entry"))) or {})
             if p.get("kind") == "forward":
-                r = ((p.get("forwarded") or {}).get("original_sender") or {}).get("rights") or "ask"
+                fw = p.get("forwarded") if isinstance(p.get("forwarded"), dict) else {}
+                r = (fw.get("original_sender") or {}).get("rights") or "ask"
+                every = every if every is not None else M.peers_load(y.local, scoped=False)
+                who = M.person_of(every, every.get((fw.get("original") or {}).get("from") or ""))
         except (ValueError, KeyError, TypeError):
             r = None
         out[w["msg_id"]] = r
+        if who and persons is not None:
+            persons[w["msg_id"]] = who
     return out
 
 

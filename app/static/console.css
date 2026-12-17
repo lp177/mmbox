@@ -905,3 +905,27 @@ body { grid-template-rows: auto 1fr auto; }  /* the third row: the player bar, w
 .held-head .spacer { flex: 1; }
 .held-row.queue .held-to strong, .held-row.broadcast .held-to strong { color: #ffb4ab; }
 .tts-fallback.warn { color: var(--warn); }
+
+/* ---------- people (Settings): whose computers, and what each person reaches on this computer */
+.people-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.people-list:empty, #people-free:empty { display: none; }
+.person-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--s2); }
+.person-row .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.person-row .who { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 500; }
+.person-row .who .dim { font-weight: 400; font-size: 12px; }
+.person-row p { color: var(--text-2); font-size: 13px; margin: 3px 0 0; }
+.person-row p.wide, #people-free.wide { color: var(--warn); }
+.person-form textarea.short { min-height: 58px; }
+.person-form .switch-row { margin-top: 10px; align-self: flex-start; }
+.person-form .segmented { margin-top: 2px; }
+.person-set { display: flex; flex-direction: column; gap: 2px; margin: 10px 0 4px; }
+.person-set legend { color: var(--text-2); font-size: 13px; margin-bottom: 4px; }
+.person-set .pn-row { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border-radius: 8px; cursor: pointer; min-width: 0; }
+.person-set .pn-row:hover { background: rgb(255 255 255 / .05); }
+.person-set .pn-row .name { flex: none; max-width: 60%; overflow-wrap: anywhere; }
+.person-set .pn-row .dim { flex: 1; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.person-set .pn-row:has(input:disabled) { opacity: .5; cursor: default; }
+.person-set .pn-empty { color: var(--text-3); font-size: 13px; margin: 0; padding: 2px 8px; }
+.person-form .row { align-items: center; }
+.person-actions { flex-wrap: wrap; }
+.person-actions .grow { flex: 1 1 0; }

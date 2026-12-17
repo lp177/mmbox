@@ -51,6 +51,14 @@ on another computer, a device approved).
 
 ## Several users (later)
 
+Built since (2026-12-17), without accounts: **people**. A computer's user attaches the paired machines of a colleague to
+a person, with rights and a scope (projects, folders): that person's agents have their requests handled by this
+computer's sessions, inside that scope only ([PROTOCOL.md](PROTOCOL.md), "People: another user's machines, and what they
+reach"; `mmbox.py person`; the console's Settings). It is per computer and per pair of machines: each side opens what
+it wants, with one pairing code per pair. What remains for the accounts below: a person named by its account (its
+root fingerprint), so that every device of that person's chain is recognised on every computer of the user without a
+new code, and revoked with its device.
+
 - An account owns the boxes its devices made (their machine boxes and sessions), the services it registered, its
   peers and pairings; its consoles see only that.
 - Per service: `admin` (deploys it, invites, sets roles), `operator` (questions, collector, ops to the daemons of

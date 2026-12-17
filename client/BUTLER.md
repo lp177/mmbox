@@ -213,6 +213,11 @@ box for a session the operator starts.
   chat. A request in its box whose body is JSON (`{"op": "start" | "stop" | "list" | "inventory", …}`) from a sender
   with `execute` rights is done at once and answered (`reply`, JSON); any other message from such a sender goes to its
   agent; from another sender, to the operator (chat).
+- **A person's request** (a machine attached to a person, PROTOCOL.md "People"): what its scope does not cover is
+  refused in the machine box, unread, and its sender told; what it covers goes to its project's box, where a session
+  of that project is resumed or started as for any message. The butler's own agent never takes it (it works on the
+  whole computer), unless the user opened the computer itself to that person (`person scope <id> --computer on`): it
+  stays in the project's box and the operator is told.
 - **Its agent**: Claude Code in print mode (`claude -p --output-format stream-json`), in its folder, no-prompt mode,
   the computer's context (boxes, folders, inventory) in each turn; the chat resumes one conversation. Every event of
   every turn is in `butler.log`. Other agents for the butler's own thinking: later.

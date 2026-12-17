@@ -1871,6 +1871,7 @@ class State:
         self.desktop: Desktop | None = None
         self.known_q: set | None = None  # the questions seen at the last tick (None: not yet: no sound at the opening)
         self.rights: dict[str, dict] = {}
+        self.people: dict = {"supported": False, "persons": [], "projects": {}, "machines": []}
         self.delivery: dict[str, dict] = {}  # message id -> {"st": consumed|taken|waiting|unknown, "at": when asked}
         # reading aloud: settings in state.json ("tts"), API keys in the keyring, audio made on demand (mmbox_tts.py)
         self.tts = mmbox_tts.Tts(op.home, console_data(), KeyStore(op.home, "tts-keys"),
@@ -3286,11 +3287,32 @@ class State:
                     else:
                         src = q.get("rights_from")
                         intro = mp.get(q.get("introduced_by") or "") or {}
+                        who = M.person_of(mp, q) if hasattr(M, "person_of") else None  # a colleague's machine or session
                         rights[pid] = {"rights": M.rights_of(mp, q), "source": "follows" if src else "own",
-                                       "introduced_by": q.get("introduced_by"), "follow_label": intro.get("label") or intro.get("alias")}
+                                       "introduced_by": q.get("introduced_by"), "follow_label": intro.get("label") or intro.get("alias"),
+                                       "person": who[0] if who else None, "person_name": (who[1].get("name") or who[0]) if who else None}
             except SystemExit:
                 errors.append("rights of the machine box unreadable")
         self.rights = rights
+
+        # the people of this computer: whose paired machines are whose, and what each person reaches here
+        people: dict = {"supported": all(hasattr(M, f) for f in ("people_idx", "person_show", "known_projects")),
+                        "persons": [], "projects": {}, "machines": []}
+        if machine and people["supported"]:
+            try:
+                own = M.own_peers(machine.local)
+                pc, by_machine = M.people_idx()
+                people["persons"] = [M.person_show(k, rec, own) for k, rec in sorted(pc.items())]
+                people["projects"] = M.known_projects()
+                people["machines"] = [{"id": pid, "alias": q.get("alias"), "label": q.get("label"), "user": q.get("user"),
+                                       "host": (q.get("last_host") or {}).get("hostname"), "fingerprint": q.get("fingerprint"),
+                                       "rights": q.get("rights"), "person": by_machine.get(pid)}
+                                      for pid, q in own.items()
+                                      if not q.get("introduced_by") and not q.get("revoked_at") and not q.get("local_profile")]
+                people["mandate_max"], people["user"] = M.MANDATE_MAX, machine.user
+            except (SystemExit, OSError, ValueError, KeyError, TypeError):
+                errors.append("people of this computer unreadable")
+        self.people = people
 
 
         # the tables of active boxes
@@ -3894,7 +3916,7 @@ class State:
                 "activity": activity[-3000:], "days": self.days, "errors": errors,
                 "tuning": self.tuning(), "startup": self.startup,
                 "local_rights": self.rights.get("local"), "service_rights": self.rights.get("networks") or {},
-                "other_project_rights": self.rights.get("other_projects"),
+                "other_project_rights": self.rights.get("other_projects"), "people": self.people,
                 "questions": {"pending": self.questions.pending(), "recent": self.questions.recent(),
                               "decisions": dict(self.questions.decisions)},
                 "notify": self.notify_settings(), "sounds": SOUNDS,
@@ -4171,8 +4193,29 @@ def act(state: State, body: dict) -> dict:
         return state.answer(s("id"), body["choices"], str(body.get("text") or ""))
     if a == "decide":  # the operator's decision on a message a box asked its user about
         return state.decide(s("id"), s("decision"), str(body.get("text") or ""))
+    if a in ("person_set", "person_remove", "person_tell"):  # the people of this computer and what they reach here
+        pid = s("id")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pid):
+            return {"ok": False, "err": "a person's id: lowercase letters, digits and dashes, 40 at most"}
+        args, stdin = ["--profile", M.MACHINE_PROFILE, "person", a[7:], pid], None
+        if a == "person_set":
+            rec = body.get("record")
+            if not isinstance(rec, dict):
+                return {"ok": False, "err": "record: an object"}
+            if body.get("new") and any(x.get("id") == pid for x in state.people.get("persons") or []):
+                return {"ok": False, "err": f"a person `{pid}` exists already: edit it"}
+            args, stdin = args + ["--json", "-"], json.dumps(rec)
+        if a != "person_tell" and body.get("open") is True:  # machines leave the person: said by the operator
+            args.append("--open")
+        r = run_client(args, stdin=stdin)
+        threading.Thread(target=state.refresh, daemon=True).start()
+        return r
     if a == "rights":  # how this computer handles what a box (or a machine and its sessions) sends
         target, rights = s("target"), s("rights")
+        if re.fullmatch(r"person:[a-z0-9][a-z0-9-]{0,39}", target) and rights in ("execute", "ask", "archive"):
+            r = run_client(["--profile", M.MACHINE_PROFILE, "person", "rights", target[7:], rights])  # all its machines
+            threading.Thread(target=state.refresh, daemon=True).start()
+            return r
         urls = {x["url"] for x in state.snapshot.get("servers", [])}
         if rights not in ("execute", "ask", "archive", "follow") or not (
                 target in ("local", "projects") or re.fullmatch(r"m[0-9a-z]{12}", target)

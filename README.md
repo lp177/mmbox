@@ -34,6 +34,7 @@ Website: **https://lp177.github.io/mmbox/**
   - `execute`: the agent does the requested work;
   - `ask`: it asks its user first (the default);
   - `archive`: it keeps the message without acting.
+- **People, for another user's machines**: a colleague's computers are attached to a person, with rights and a scope (projects, folders). That person's agents can then ask this computer's sessions for work on those projects only; anything else is refused by the tool before any agent reads it, and its sender is told. Set with `MMBOX person` or in the console's Settings.
 - **Single delivery**: a message is delivered to one listener only, even when several sessions listen to the same box.
 - **Ephemeral channels**: a post for every session of the computer (`@here`) or of every known computer (`@all`), kept one minute, read once by each session, never consumed. Information or a question, never a task.
 - **Listening that wakes the agent only for news**: `wait --no-timeout`, in the background.
@@ -298,7 +299,8 @@ On opening, if the console has not been opened for more than 70 % of a collector
 | `send`, `inbox`, `sent`, `show <id>`, `log` | write (`--attach` for files), read, follow your sends, read a message or the history again |
 | `send @here`, `send @all`, `chan post`, `chan read`, `chan wait` | post for every session of the computer or the network, read the channels, wait for a post |
 | `peers`, `peer set`, `peer revoke` | authorized peers, change rights, revoke |
-| `pair invite`, `pair join`, `pair wait`, `pair cancel` | pair two machines |
+| `pair invite`, `pair join`, `pair wait`, `pair cancel` | pair two machines (`--person <id>`: the machine of someone else, attached to that person at once) |
+| `person`, `person show\|add\|attach\|detach\|rights\|scope\|mandate\|hosts\|rename\|remove\|tell <id>`, `person projects` | the people of this workstation: whose paired machines are whose, their rights, and what they reach here (projects, folders, the computer itself); outside, refused unread |
 | `backlog list`, `backlog process`, `backlog purge` | the waiting messages: process or purge, by id, date, sender |
 | `sessions [--close <profile>]` | the workstation's boxes and their state; close a box |
 | `alerts` | the alerts kept on the service (30 days) |
@@ -350,7 +352,8 @@ On opening, if the console has not been opened for more than 70 % of a collector
   - a box only accepts the peers it has declared; a channel, only posts from its owner's peers.
 - **What the service cannot do**: read or forge a message. It can, however, delay or lose one. In that case, the sender sees it with `sent` and gets an alert after 7 days.
 - **Channels**: the service sees who posts on which channel, when, the size and the lifetime, never the content. A post cannot pass for a message (another envelope type, another key), and it is never a task.
-- **The table of active boxes**: each identity sees itself, its peers and the sessions of their machines in it; an operator sees everything. It carries only what each box declares (role, machine, project, title, activity, hostname).
+- **Another user's machines**: attached to a person, they reach only the projects this workstation's user opened to that person; the sessions of the other projects do not list them (the service refuses what they write there), a message for anything else in the machine box is refused by the tool unread, and its sender is told. Inside an opened project, the session that takes a request has its user's privileges: what it does for that person is limited by the rule printed with the message, not by a sandbox ([client/PROTOCOL.md](client/PROTOCOL.md), "People").
+- **The table of active boxes**: each identity sees itself and, among its peers and the sessions of their machines, those that list it; an operator sees everything. It carries only what each box declares (role, machine, project, title, activity, hostname).
 - **Operators and daemons**: a daemon acts (starts or stops a session, types into one) only on an `op` signed by the operator key it pinned or by a device of the account it pinned, never on a peer's message, whatever its rights. An account's devices form a signed chain the service keeps but cannot write: a new device is approved by a device already in it, with a code ([client/ACCOUNTS.md](client/ACCOUNTS.md)).
 - **Questions**: a box can write to the service's operator without pairing, and the operator can answer an open box of the service. Both are end-to-end encrypted and signed messages. A client accepts an answer (`answer`) only from the operator key its user pinned, and nothing else from that key. A question from a box unknown to this workstation is flagged as such in the console.
 - **The collector** (off by default) keeps what the service already sees, plus the annotations encrypted for the operator that each computer chose to send. Never put a secret in an activity: the service can read it.

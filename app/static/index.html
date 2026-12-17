@@ -373,6 +373,16 @@
           <h3 id="set-account">Account</h3>
           <div id="acct-body" class="acct-body"><p class="dim">…</p></div>
         </section>
+        <section class="card" aria-labelledby="set-people" id="set-people-card">
+          <h3 id="set-people">People and what they reach here</h3>
+          <p class="help">A colleague's computers, paired by code with this one, are attached to a person. That person's agents then reach only the projects you choose, with the handling you choose. A request for anything else is refused by the tool itself, before any agent of this computer reads it, and its sender is told; the sessions of the other projects are not shown to that person at all.</p>
+          <p id="people-none" class="notice" hidden></p>
+          <ul id="people-list" class="people-list" aria-label="People of this computer"></ul>
+          <p id="people-free" class="help"></p>
+          <div class="actions">
+            <button id="person-add" class="btn filled ripple" type="button">Add a person</button>
+          </div>
+        </section>
         <section class="card" aria-labelledby="set-butler">
           <h3 id="set-butler">Butler and new sessions</h3>
           <label class="switch-row"><input type="checkbox" role="switch" id="sb-run" class="switch"> <span>Run this computer's butler with the console</span></label>
@@ -657,6 +667,61 @@
       <div class="actions">
         <button class="btn ripple" value="cancel" formnovalidate type="submit">Cancel</button>
         <button class="btn filled ripple" value="save" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- A person: its computers, how its requests are handled, what they reach on this computer -->
+  <dialog id="person-dialog" aria-labelledby="person-title">
+    <form id="person-form" method="dialog" class="dialog-body person-form">
+      <h2 id="person-title">Person</h2>
+      <div class="row">
+        <div class="field"><input id="pn-id" required placeholder=" " pattern="[a-z0-9][a-z0-9\-]{0,39}" maxlength="40" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="pn-id-help"><label for="pn-id">Id (e.g. alex)</label></div>
+        <div class="field"><input id="pn-name" placeholder=" " maxlength="80" autocomplete="off"><label for="pn-name">Name</label></div>
+      </div>
+      <p class="help" id="pn-id-help">The id is what agents and commands name this person by: lowercase letters, digits and dashes. It cannot be changed later.</p>
+
+      <fieldset class="person-set" id="pn-machines" aria-describedby="pn-machines-help">
+        <legend>Its computers</legend>
+      </fieldset>
+      <p class="help" id="pn-machines-help"></p>
+
+      <h3 class="card-sub" id="pn-rights-title">How its requests are handled</h3>
+      <fieldset class="segmented" aria-labelledby="pn-rights-title" aria-describedby="pn-rights-help">
+        <label><input type="radio" name="pn-rights" value="execute"> <span>Execute</span></label>
+        <label><input type="radio" name="pn-rights" value="ask"> <span>Ask</span></label>
+        <label><input type="radio" name="pn-rights" value="archive"> <span>Ignore</span></label>
+      </fieldset>
+      <p class="help" id="pn-rights-help">Only within what this person reaches, below. Execute: a session does what is asked, as if you had asked it. Ask: the session asks you first. Ignore: kept, never acted upon.</p>
+
+      <h3 class="card-sub" id="pn-scope-title">What it reaches on this computer</h3>
+      <fieldset class="person-set" id="pn-projects" aria-describedby="pn-scope-help">
+        <legend>Projects</legend>
+      </fieldset>
+      <div class="row">
+        <div class="field"><input id="pn-project-new" placeholder=" " autocomplete="off" spellcheck="false" aria-describedby="pn-scope-help"><label for="pn-project-new">Another project (its folder's name)</label></div>
+        <button class="btn ripple" type="button" id="pn-project-add">Add</button>
+      </div>
+      <p class="help" id="pn-scope-help">A project is the folder its sessions run in; it is pinned to that folder, so a folder of the same name elsewhere is not it. A request for a project that is not checked is refused before any agent reads it.</p>
+      <div class="field"><textarea id="pn-folders" class="short" placeholder=" " rows="2" spellcheck="false" aria-describedby="pn-folders-help"></textarea><label for="pn-folders">Whole folders (one per line)</label></div>
+      <p class="help" id="pn-folders-help">Every project under one of these folders, present and future (for example the folder that holds the company's checkouts). Never your home folder.</p>
+      <label class="switch-row"><input type="checkbox" role="switch" id="pn-computer" class="switch" aria-describedby="pn-computer-help"> <span>Also requests that name no project</span></label>
+      <p class="help" id="pn-computer-help">Off: a request must be for a project above. On: this computer's own box and its butler take its requests too, whatever they are about.</p>
+      <label class="switch-row"><input type="checkbox" role="switch" id="pn-all" class="switch" aria-describedby="pn-all-help"> <span>No limit: everything on this computer</span></label>
+      <p class="help" id="pn-all-help">Every project and session, now and later, personal ones included. For your own second identity, not for a colleague.</p>
+
+      <h3 class="card-sub">What a session is told with each of its requests</h3>
+      <div class="field"><textarea id="pn-hosts" class="short" placeholder=" " rows="2" spellcheck="false" aria-describedby="pn-hosts-help"></textarea><label for="pn-hosts">Servers it may have sessions work on (one per line)</label></div>
+      <p class="help" id="pn-hosts-help">Full host names. Shown to the session with each request, and to this person's computers; for any other server your own rules for a new host apply.</p>
+      <div class="field"><textarea id="pn-mandate" class="short" placeholder=" " rows="3" maxlength="800" aria-describedby="pn-mandate-help"></textarea><label for="pn-mandate">Your standing instruction about this person</label></div>
+      <p class="help" id="pn-mandate-help">In your words, read by the session before it acts: what this person may ask for, what needs your word first. 800 characters at most.</p>
+
+      <p id="pn-error" class="error" role="alert"></p>
+      <div class="actions person-actions">
+        <button class="btn text danger ripple" id="pn-remove" type="button">Remove this person</button>
+        <span class="grow"></span>
+        <button class="btn ripple" value="cancel" formnovalidate type="submit">Cancel</button>
+        <button class="btn filled ripple" value="save" type="submit" id="pn-save">Save</button>
       </div>
     </form>
   </dialog>

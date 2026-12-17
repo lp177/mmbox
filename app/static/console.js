@@ -462,8 +462,10 @@ function rightsOf(node) {
     }
     const b = S.boxes.get(node.key);
     const butler = [...S.boxes.values()].find((x) => x.role === "butler" && !x.local && machineKey(x) === node.key);
-    return b?.rights ? { target: b.id, rights: b.rights.rights, source: b.rights.source, butler: !!butler, butlerBox: butler?.id,
-      title: `Messages from ${nm(machineName(node.key))} and its sessions` + networkNote(b) }
+    const who = b?.rights?.person;  // a colleague's computer: the handling is its person's, for all that person's computers
+    return b?.rights ? { target: who ? "person:" + who : b.id, rights: b.rights.rights, source: b.rights.source, butler: !!butler, butlerBox: butler?.id,
+      title: (who ? `Requests of ${nm(b.rights.person_name || who)} (every computer of this person, and their sessions), within what this person reaches here`
+        : `Messages from ${nm(machineName(node.key))} and its sessions`) + networkNote(b) }
       : typeof ttsReady === "function" && ttsReady() ? { noRights: true, ttsOnly: true, title: `Computer ${nm(machineName(node.key))}` } : null;
   }
   if (node.type === "server") {
@@ -1171,7 +1173,8 @@ function openBoxCard(id) {
           ? ` · another project (${b.rights.other_project}): ` + ({ own: "own setting", project: "its project's setting", computer: "this computer's setting for other projects",
             network: `default of the network ${(S.servers.get(String(b.rights.source).slice(8)) || {}).name || String(b.rights.source).slice(8)}`,
             default: "nothing set, so Ask" }[String(b.rights.source).split(":")[0]] || "?")
-          : { follows: " · follows its workstation", local: " · as the sessions of this computer", own: " · own setting" }[b.rights.source] || ""))] : null,
+          : ({ follows: " · follows its workstation", local: " · as the sessions of this computer", own: " · own setting" }[b.rights.source] || "")
+            + (b.rights.person ? ` · ${b.rights.person_name || b.rights.person}'s (a person): only within what it reaches here (Settings, People)` : "")))] : null,
       h("dt", {}, "Servers"), h("dd", {}, (b.servers || []).map((u) => (S.servers.get(u) || {}).name || u).join(", ") || "—"),
       b.agent ? [h("dt", {}, "Agent"), h("dd", {}, b.agent + (b.user ? ` · ${b.user}` : ""))] : null,
       b.role !== "machine" && b.role !== "operator" ? [h("dt", {}, "Model"), h("dd", {}, modelName(b) || "not declared (older client, or no --model)")] : null));
@@ -2308,6 +2311,7 @@ function renderSettings() {
     $("#t-env").textContent = Object.keys(t.env || {}).length ? "An environment variable overrides: " + Object.keys(t.env).join(", ") : "";
   }
   renderPurgeKeep();
+  renderPeople();
   const od = t?.effective?.on_done;
   for (const r of document.querySelectorAll('input[name="on-done"]')) { r.disabled = !od; if (od && document.activeElement !== r) r.checked = r.value === od; }
   $("#on-done-src").textContent = !od ? "The mmbox client of this computer predates this setting: update it."
@@ -2355,6 +2359,132 @@ $("#d-all").addEventListener("change", async (e) => {
   r.ok ? toast(r.debug_all ? "Every message stays in the list" : "Only the useful messages in the list") : toast("Failed: " + (r.err || "?"), true);
   poll(true);
 });
+// ---------------------------------------------------------------- people: whose computers, and what each person reaches here
+// The card lists them; one is edited in a dialog, which a refresh never redraws (what is being typed stays).
+const PN = { id: null, had: [], projects: new Map(), known: {} };  // projects: key -> the folder it is pinned to, or null
+const machineLine = (m) => `${m.alias || m.id}`;
+const machineHint = (m) => [m.user ? "user " + m.user : "", m.host ? "host " + m.host : "", m.fingerprint ? "fingerprint " + m.fingerprint : ""].filter(Boolean).join(" · ");
+function renderPeople() {
+  const p = S.snap?.people, list = $("#people-list");
+  if (!list || !p) return;
+  const none = $("#people-none"), free = $("#people-free");
+  if (!p.supported || !S.snap?.local?.machine) {
+    none.hidden = false;
+    none.textContent = p.supported ? "This computer has no machine box yet: start a session first." : "The mmbox client of this computer predates people and scopes: update it.";
+    list.replaceChildren(); free.textContent = ""; $("#person-add").disabled = true;
+    return;
+  }
+  none.hidden = true; $("#person-add").disabled = false;
+  list.replaceChildren(...(p.persons || []).map((x) => h("li", { class: "person-row" },
+    h("div", { class: "grow" },
+      h("div", { class: "who" }, h("span", { class: "uname" }, x.name || x.id), x.name && x.name !== x.id ? h("span", { class: "dim" }, x.id) : null,
+        h("span", { class: "chip rights-chip " + x.rights, title: "How its requests are handled, within what it reaches" }, RIGHTS_SHORT[x.rights] || "?")),
+      h("p", { class: x.scope?.all ? "wide" : null }, "Reaches: " + x.reaches),
+      h("p", {}, x.machines.length ? "Computers: " + x.machines.map((m) => nm(m.alias || m.id) + (m.paired ? "" : " (no longer paired)")).join(", ")
+        : `No computer yet: pair one for this person (mmbox.py pair invite --person ${x.id}), or attach one with Edit.`)),
+    h("button", { class: "btn small ripple", type: "button", "aria-label": `Edit ${plain(x.name || x.id)}`, onclick: () => openPerson(x.id) }, "Edit"))));
+  const loose = (p.machines || []).filter((m) => !m.person && m.user && m.user !== p.user);
+  free.classList.toggle("wide", loose.length > 0);
+  setRich(free, loose.length ? `Attached to nobody: ${loose.map((m) => `${nm(m.alias || m.id)} (user ${m.user})`).join(", ")}. ${loose.length > 1 ? "These computers of another user reach" : "This computer of another user reaches"} every project of this computer: add its person to choose what it reaches.`
+    : (p.persons || []).length ? "" : "Nobody yet: each paired computer has its own handling and reaches every project of this computer.");
+}
+function drawPersonProjects() {
+  const keys = [...new Set([...Object.keys(PN.known), ...PN.projects.keys()])].sort();
+  const all = $("#pn-all").checked;
+  $("#pn-projects").replaceChildren(h("legend", {}, "Projects"), ...(keys.length ? keys.map((k) => {
+    const folder = PN.projects.get(k) || PN.known[k]?.folder || null, n = PN.known[k]?.boxes || 0;
+    return h("label", { class: "pn-row", title: folder ? `${k}: ${folder}` : `${k}: no session of it ran here yet, taken by its name alone` },
+      h("input", { type: "checkbox", class: "check", value: k, checked: PN.projects.has(k), disabled: all,
+        onchange: (e) => { e.target.checked ? PN.projects.set(k, PN.projects.get(k) || PN.known[k]?.folder || null) : PN.projects.delete(k); } }),
+      h("span", { class: "name" }, k),
+      h("span", { class: "dim" }, (folder || "folder not known yet") + (n ? ` · ${n} open session${n > 1 ? "s" : ""}` : "")));
+  }) : [h("p", { class: "pn-empty" }, "No project ran a session on this computer yet: name one below.")]));
+}
+function personAllState() {
+  const all = $("#pn-all").checked;
+  for (const el of [$("#pn-computer"), $("#pn-folders"), $("#pn-project-new"), $("#pn-project-add")]) el.disabled = all;
+  drawPersonProjects();
+}
+function openPerson(id) {
+  const p = S.snap?.people || {}, x = (p.persons || []).find((y) => y.id === id) || null;
+  Object.assign(PN, { id: x ? x.id : null, had: x ? x.machines.map((m) => m.id) : [], known: p.projects || {},
+    projects: new Map(Object.entries(x?.scope?.projects || {})) });
+  setRich($("#person-title"), x ? `Edit ${nm(x.name || x.id)}` : "Add a person");
+  $("#pn-id").value = x?.id || ""; $("#pn-id").readOnly = !!x;
+  $("#pn-id-help").hidden = !!x;
+  $("#pn-name").value = x?.name || "";
+  for (const r of $$('input[name="pn-rights"]')) r.checked = r.value === (x?.rights || "ask");
+  const ms = [...(p.machines || [])], nameOf = (k) => (p.persons || []).find((y) => y.id === k)?.name || k;
+  for (const m of x?.machines || []) if (!ms.some((y) => y.id === m.id)) ms.push({ ...m, person: x.id, gone: true });
+  $("#pn-machines").replaceChildren(h("legend", {}, "Its computers"), ...(ms.length ? ms.map((m) =>
+    h("label", { class: "pn-row", title: `${m.id}${machineHint(m) ? " · " + machineHint(m) : ""}` },
+      h("input", { type: "checkbox", class: "check", value: m.id, checked: !!x && m.person === x.id }),
+      h("span", { class: "name uname" }, machineLine(m)),
+      h("span", { class: "dim" }, (m.gone ? "no longer paired" : m.person && m.person !== x?.id ? `now of ${nameOf(m.person)}: checking it moves it here`
+        : [m.user ? "user " + m.user : "", m.host || ""].filter(Boolean).join(" · ")))))
+    : [h("p", { class: "pn-empty" }, "No computer is paired with this one yet.")]));
+  $("#pn-machines-help").textContent = "A computer paired by code belongs to one person; the sessions it introduces follow it. To pair a new one for this person, on this computer: mmbox.py pair invite --person "
+    + (x?.id || "<id>") + " (skill mmbox-pair). It is attached at once and reaches nothing until a project is checked below.";
+  $("#pn-project-new").value = "";
+  $("#pn-folders").value = (x?.scope?.folders || []).join("\n");
+  $("#pn-computer").checked = !!x?.scope?.computer; $("#pn-all").checked = !!x?.scope?.all;
+  $("#pn-hosts").value = (x?.hosts || []).join("\n");
+  $("#pn-mandate").value = x?.mandate || "";
+  $("#pn-error").textContent = "";
+  $("#pn-remove").hidden = !x;
+  personAllState();
+  const dlg = $("#person-dialog");
+  dlg.returnValue = "";
+  dlg.showModal();
+  (x ? $("#pn-name") : $("#pn-id")).focus();
+}
+const personLines = (el) => el.value.split("\n").map((v) => v.trim()).filter(Boolean);
+const OPENS = "With no person, a computer has its own handling again and reaches every project of this computer, whose sessions are all introduced to it. To cut a computer off instead, revoke it (mmbox.py peer revoke).";
+$("#pn-all").addEventListener("change", personAllState);
+$("#pn-project-add").addEventListener("click", () => {
+  const inp = $("#pn-project-new"), k = inp.value.trim().toLowerCase();
+  if (!/^[a-z0-9._-]{1,80}$/.test(k)) { $("#pn-error").textContent = "A project is named by the folder its sessions run in: letters, digits, dots, dashes."; inp.focus(); return; }
+  $("#pn-error").textContent = "";
+  PN.projects.set(k, PN.projects.get(k) || PN.known[k]?.folder || null);
+  inp.value = "";
+  drawPersonProjects();
+});
+$("#pn-project-new").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("#pn-project-add").click(); } });
+$("#person-form").addEventListener("submit", async (e) => {
+  if (e.submitter?.value !== "save") return;
+  e.preventDefault();
+  const id = PN.id || $("#pn-id").value.trim(), err = $("#pn-error"), btn = $("#pn-save");
+  const machines = $$('#pn-machines input:checked').map((i) => i.value);
+  const record = { name: $("#pn-name").value.trim() || id, rights: $('input[name="pn-rights"]:checked')?.value || "ask", machines,
+    scope: { all: $("#pn-all").checked, computer: $("#pn-computer").checked, projects: Object.fromEntries(PN.projects), folders: personLines($("#pn-folders")) },
+    hosts: personLines($("#pn-hosts")), mandate: $("#pn-mandate").value.trim() };
+  const left = PN.had.filter((m) => !machines.includes(m)), names = (S.snap?.people?.machines || []);
+  const label = (m) => nm(names.find((y) => y.id === m)?.alias || m);
+  if (left.length && !await confirmAsk(`Take ${left.map(label).join(", ")} away from ${nm(record.name)}?`, "The pairing stays. " + OPENS, "Detach")) return;
+  if (record.scope.all && !(S.snap?.people?.persons || []).find((y) => y.id === id)?.scope?.all
+      && !await confirmAsk(`Let ${nm(record.name)} reach everything on this computer?`, "Every project and session of this computer, personal ones included, now and later, with the handling chosen. Its requests are no longer limited to chosen projects.", "No limit")) return;
+  busy(btn, true);
+  const r = await action({ action: "person_set", id, record, new: !PN.id, open: left.length > 0 });
+  busy(btn, false);
+  if (!r.ok) { err.textContent = (r.err || r.out || "failed").trim().split("\n").at(-1); return; }
+  $("#person-dialog").close("save");
+  toast(`${record.name}: saved` + (machines.length ? ", its computers are told what this computer takes from them" : ""));
+  poll(true);
+});
+$("#pn-remove").addEventListener("click", async () => {
+  const x = (S.snap?.people?.persons || []).find((y) => y.id === PN.id);
+  if (!x) return;
+  const n = x.machines.length;
+  if (!await confirmAsk(`Remove ${nm(x.name || x.id)}?`, n ? `Its ${n} computer${n > 1 ? "s keep their" : " keeps its"} pairing. ` + OPENS
+    : "It holds no computer: nothing else changes.", "Remove")) return;
+  const r = await action({ action: "person_remove", id: x.id, open: n > 0 });
+  if (!r.ok) { $("#pn-error").textContent = (r.err || r.out || "failed").trim().split("\n").at(-1); return; }
+  $("#person-dialog").close("removed");
+  toast(`${x.name || x.id} removed`);
+  poll(true);
+});
+$("#person-add").addEventListener("click", () => openPerson(null));
+
 // the purge's kept delay for open sessions: a number and its unit, shown in the largest unit that divides it
 const PURGE_KEEP_DEFAULT = 86400, PURGE_KEEP_MAX = 366 * 86400;
 const PK = { shown: null };  // the value last put in the fields (a refresh does not undo what is being typed)

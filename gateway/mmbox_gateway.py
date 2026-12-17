@@ -1187,8 +1187,10 @@ async def box_close(request: web.Request) -> web.Response:
 
 async def boxes(request: web.Request) -> web.Response:
     """The table of active boxes: what each declared, its card's label, when it was last heard of, whether a listener
-    waits on it now and how many entries wait in it. An operator sees every box; any other identity sees itself, the
-    identities it lists as its peers, and the sessions whose machine box is one of those (verified by that machine)."""
+    waits on it now and how many entries wait in it. An operator sees every box; any other identity sees itself and,
+    among the identities it lists as its peers and the sessions whose machine box is one of those (verified by that
+    machine), only the boxes that list it too: a box that does not accept an identity's messages (a session of a
+    project that identity's person does not reach, on its computer) shows it nothing of itself."""
     me, _ = await signed_json(request)
     r = request.app["redis"]
     seen = await r.hgetall("mmbox:seen")
@@ -1203,13 +1205,14 @@ async def boxes(request: web.Request) -> web.Response:
             p.get(f"mmbox:card:{i}")
             p.exists(f"mmbox:watch:{i}")
             p.xlen(f"mmbox:in:{i}")
+            p.hexists(f"mmbox:links:{i}", me)
         res = await p.execute()
     now_ms = int(time.time() * 1000)
     out = []
     for n, i in enumerate(ids):
-        b, c, w, q = res[4 * n:4 * n + 4]
+        b, c, w, q, lists_me = res[5 * n:5 * n + 5]
         b, c = _loads(b) or {}, _loads(c) or {}
-        if allowed is not None and i not in allowed and not (b.get("machine") in allowed and b.get("machine_ok")):
+        if allowed is not None and i != me and not (lists_me and (i in allowed or (b.get("machine") in allowed and b.get("machine_ok")))):
             continue
         out.append({**{k: v for k, v in b.items() if k != "closed_ms"}, "id": i, "declared": bool(b),
                     "label": b.get("label") or c.get("label"), "agent": b.get("agent") or c.get("agent"),
