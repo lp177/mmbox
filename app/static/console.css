@@ -918,6 +918,20 @@ body { grid-template-rows: auto 1fr auto; }  /* the third row: the player bar, w
 .person-form textarea.short { min-height: 58px; }
 .person-form .switch-row { margin-top: 10px; align-self: flex-start; }
 .person-form .segmented { margin-top: 2px; }
+.person-btns { display: flex; flex-direction: column; align-items: stretch; gap: 4px; flex: none; }
+.rights-chip.enclosure { background: rgb(138 180 248 / .16); color: var(--primary); }
+.pn-confine { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 0; padding: 2px 0 6px 12px; border-left: 2px solid var(--line-strong); }
+.pn-confine > .card-sub:first-child { margin-top: 6px; }
+.pn-confine .switch-row:has(input:disabled) { opacity: .5; cursor: default; }
+#confined-block { margin-top: 6px; }
+#confined-warn { margin: 6px 0 10px; line-height: 1.9; }
+#confined-warn .btn { margin-left: 8px; vertical-align: middle; }
+.confined-row .subject { color: var(--text); overflow-wrap: anywhere; }
+.confined-body { margin-top: 6px; }
+.confined-body summary { cursor: pointer; color: var(--primary); font-size: 13px; border-radius: 4px; width: fit-content; }
+.confined-body summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.confined-body pre { margin: 6px 0 0; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.people-list > .pn-empty { color: var(--text-3); font-size: 13px; padding: 2px 4px; }
 .person-set { display: flex; flex-direction: column; gap: 2px; margin: 10px 0 4px; }
 .person-set legend { color: var(--text-2); font-size: 13px; margin-bottom: 4px; }
 .person-set .pn-row { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border-radius: 8px; cursor: pointer; min-width: 0; }

@@ -3310,6 +3310,7 @@ class State:
                                       for pid, q in own.items()
                                       if not q.get("introduced_by") and not q.get("revoked_at") and not q.get("local_profile")]
                 people["mandate_max"], people["user"] = M.MANDATE_MAX, machine.user
+                people["confine"] = confine_state()
             except (SystemExit, OSError, ValueError, KeyError, TypeError):
                 errors.append("people of this computer unreadable")
         self.people = people
@@ -3969,6 +3970,34 @@ def tier_of(m: dict) -> int:
 
 
 # ---------------------------------------------------------------- actions: through mmbox.py itself
+CONFINED_SHOWN_S, CONFINED_SHOWN_N = 86400, 12  # a confined person's finished requests listed in Settings: how long, how many
+
+
+def confine_state() -> dict:
+    """Enclosures on this computer (client/mmbox_confine.py): whether one can be made here, whether the daemon that
+    handles the confined people's requests runs, and those requests: the open ones and the last finished ones. A request's
+    text is given only while it waits for the operator's word (what they agree to), never a variable's value."""
+    C = M.confine_module() if hasattr(M, "confine_module") else None
+    ok, why = C.available() if C else (False, "the mmbox client of this computer predates enclosures: update it")
+    out: dict = {"supported": bool(C), "available": bool(ok), "why": None if ok else why, "daemon": False, "jobs": [],
+                 "minutes": list(getattr(M, "CONFINE_MINUTES", (60, 720)))}
+    if not B or not hasattr(B, "confined_state"):
+        return out
+    out["daemon"] = bool(B.control_state()["running"])
+    now, ended = time.time(), 0
+    for j in sorted(B.confined_state()["jobs"].values(), key=lambda j: j.get("at") or 0, reverse=True):
+        waits = j.get("state") in B.CONFINED_OPEN
+        if not waits:
+            ended += 1
+            if ended > CONFINED_SHOWN_N or now - float(j.get("ended") or j.get("at") or 0) > CONFINED_SHOWN_S:
+                continue
+        out["jobs"].append({**{k: j.get(k) for k in ("id", "person", "project", "from", "rights", "subject", "kind", "at",
+                                                      "state", "note", "ended", "took_s")},
+                            "open": waits,
+                            "body": str((j.get("payload") or {}).get("body") or "")[:4000] if j.get("state") == "asking" else None})
+    return out
+
+
 def run_client(args: list[str], stdin: str | None = None, timeout: float = 120) -> dict:
     try:
         p = subprocess.run([sys.executable, str(CLIENT)] + args, input=stdin, capture_output=True, text=True, creationflags=NOWIN,
@@ -4208,6 +4237,21 @@ def act(state: State, body: dict) -> dict:
         if a != "person_tell" and body.get("open") is True:  # machines leave the person: said by the operator
             args.append("--open")
         r = run_client(args, stdin=stdin)
+        threading.Thread(target=state.refresh, daemon=True).start()
+        return r
+    if a in ("person_sees", "person_check"):  # what a person's enclosure would see; with a check, whether its agent answers in it
+        pid = s("id")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pid):
+            return {"ok": False, "err": "a person's id: lowercase letters, digits and dashes, 40 at most"}
+        args = ["--profile", M.MACHINE_PROFILE, "person", "confine", pid] + (["--check"] if a == "person_check" else [])
+        if body.get("project"):
+            args += ["--project", str(body["project"])[:80]]
+        return run_client(args, timeout=300 if a == "person_check" else 60)
+    if a in ("confined_run", "confined_drop"):  # the operator's word on a confined person's request that waits
+        jid = s("id")
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", jid):
+            return {"ok": False, "err": "a request's id"}
+        r = run_client(["daemon", "confined", a[9:], jid], timeout=30)
         threading.Thread(target=state.refresh, daemon=True).start()
         return r
     if a == "rights":  # how this computer handles what a box (or a machine and its sessions) sends

@@ -114,7 +114,7 @@ SLOW_RTT_MS = float(os.environ.get("MMBOX_SLOW_RTT_MS", "300"))  # a service thi
 START_SYNC_S = 20.0  # `start` waits this long at most for the other open sessions' links (the rest goes on meanwhile)
 # One request to a service, long polls aside: `start` lowers it (a slow VPN must not hold a session without listener)
 CALL_TIMEOUT = [float(os.environ.get("MMBOX_CALL_TIMEOUT_S", "40"))]
-SILENT = ("pinged", "pong", "link", "transport", "retired", "introduced", "granted", "refused")  # bookkeeping done by the tool itself: never
+SILENT = ("pinged", "pong", "link", "transport", "retired", "introduced", "granted", "refused", "confined")  # bookkeeping done by the tool itself: never
 # wakes the agent (an introduced session is trusted by the tool on its own: the agent would only read "nothing to do")
 TOOL_KINDS = ("ping", "pong", "notice", "forward", "transport", "retire", "link", "introduce", "grant")  # never relayed
 # Boxes that never close: the machine box (every session of the computer) and the project boxes (every session of one
@@ -2172,6 +2172,48 @@ MANDATE_MAX = 800  # the user's standing instruction about a person, shown with 
 _PEOPLE: dict = {"key": None, "idx": ({}, {})}  # (people, {machine id: person id}): one value, swapped at once
 
 
+CONFINE_MEMORY = ("no", "ro", "rw")
+CONFINE_LOGIN = ("computer", "own")
+CONFINE_MINUTES = (60, 720)  # a confined request's agent: cut after this long (default, most)
+
+
+def confine_clean(v) -> dict:
+    """A person's `confine` record, whatever the file holds. `on`: what this person asks is handled in an enclosure
+    (mmbox_confine.py), never by a session. The rest is what that enclosure is given beyond the project's folder,
+    chosen by the user when it is made: nothing here is a secret, only where they are (paths, names, a command)."""
+    v = v if isinstance(v, dict) else {}
+    words = lambda xs, n, size: [str(x).strip()[:size] for x in (xs if isinstance(xs, list) else []) if str(x).strip()][:n]
+    flag = lambda k, d: v[k] if isinstance(v.get(k), bool) else d
+    try:
+        minutes = max(1, min(int(v.get("minutes") or CONFINE_MINUTES[0]), CONFINE_MINUTES[1]))
+    except (TypeError, ValueError):
+        minutes = CONFINE_MINUTES[0]
+    return {"on": v.get("on") is True, "model": str(v.get("model") or "").strip()[:80] or None, "minutes": minutes,
+            "login": v.get("login") if v.get("login") in CONFINE_LOGIN else "computer",
+            "memory": v.get("memory") if v.get("memory") in CONFINE_MEMORY else "ro",
+            "instructions": flag("instructions", True), "skills": flag("skills", True), "git": flag("git", True),
+            "ssh_keys": words(v.get("ssh_keys"), 20, 400), "ssh_agent": flag("ssh_agent", False),
+            "ssh_config": flag("ssh_config", True),
+            "env": [n for n in words(v.get("env"), 60, 80) if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)],
+            "env_cmd": str(v.get("env_cmd") or "").strip()[:1000],
+            "ro": words(v.get("ro"), 40, 400), "rw": words(v.get("rw"), 40, 400)}
+
+
+def confined(person: dict | None) -> bool:
+    """Whether what a person asks is handled in an enclosure, never by a session of this computer."""
+    return bool(person and (person.get("confine") or {}).get("on"))
+
+
+def confine_module():
+    """client/mmbox_confine.py (enclosures), beside this file; None with an older clone."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import mmbox_confine
+        return mmbox_confine
+    except ImportError:
+        return None
+
+
 def person_clean(v: dict) -> dict:
     """A person's record as the tool uses it, whatever the file holds: every field present, nothing unexpected."""
     sc = v.get("scope") if isinstance(v.get("scope"), dict) else {}
@@ -2188,7 +2230,7 @@ def person_clean(v: dict) -> dict:
             "scope": {"all": sc.get("all") is True, "computer": sc.get("computer") is True, "projects": projects,
                       "folders": words(sc.get("folders"), 50, 400)},
             "mandate": str(v.get("mandate") or "").strip()[:MANDATE_MAX], "hosts": words(v.get("hosts"), 100, 120),
-            "created": v.get("created"), "updated": v.get("updated")}
+            "confine": confine_clean(v.get("confine")), "created": v.get("created"), "updated": v.get("updated")}
 
 
 def people_index(raw) -> tuple[dict, dict]:
@@ -2326,7 +2368,11 @@ def scope_verdict(box_conf: dict, person: dict, p: dict) -> tuple[bool, str | No
         return ok, project_key(box_conf.get("work_project")), "" if ok else "this box is outside that person's scope"
     key, what = message_project(p), None
     owner = ((Local(MACHINE_PROFILE).load("state.json", {}) or {}).get("sent_by") or {}).get(str(p.get("re") or ""))
-    if owner and (y := load_me(str(owner.get("profile") or ""))) is not None:  # an answer: for the session that asked
+    if owner and isinstance(owner.get("confined"), dict):  # it goes on with what its enclosure answered: that project
+        key = owner["confined"].get("project")
+        if project_in_scope(person, key):
+            return True, key, ""
+    elif owner and (y := load_me(str(owner.get("profile") or ""))) is not None:  # an answer: for the session that asked
         key, what = session_key(y), f"an answer to {y.label}"
         if box_in_scope(person, y.conf):
             return True, key, ""
@@ -2343,7 +2389,7 @@ def grant_of(person: dict | None) -> dict:
         return {"cleared": True}
     sc = person["scope"]
     return {"rights": person["rights"], "all": sc["all"], "computer": sc["computer"], "projects": scope_projects(person),
-            "hosts": person["hosts"]}
+            "hosts": person["hosts"], **({"confined": True} if confined(person) else {})}
 
 
 def grant_text(g: dict) -> str:
@@ -2352,7 +2398,8 @@ def grant_text(g: dict) -> str:
     what = "anything" if g.get("all") else "; ".join(
         ([("tasks for the project" + ("s " if len(g["projects"]) > 1 else " ") + ", ".join(g["projects"]))] if g.get("projects") else [])
         + (["tasks for the computer itself"] if g.get("computer") else [])) or "nothing yet"
-    return f"{what} (handled there as: {g.get('rights', 'ask')})"
+    return f"{what} (handled there as: {g.get('rights', 'ask')}" + (
+        ", in an enclosure: written to its machine box, answered by an agent that sees that project only" if g.get("confined") else "") + ")"
 
 
 def grants_sync(m: "Me", force: bool = False, say=None) -> int:
@@ -2468,9 +2515,19 @@ def person_lines(it: dict) -> list[str]:
     return out
 
 
-def refusal_text(me: "Me", who: tuple[str, dict], p: dict, key: str | None) -> str:
-    """What the sender of a refused message is told: by the tool, no agent read its message."""
+def refusal_text(me: "Me", who: tuple[str, dict], p: dict, key: str | None, how: str | None = None) -> str:
+    """What the sender of a refused message is told: by the tool, no agent read its message. `how` "confined": its
+    person is confined here, and the message reached a box its enclosure does not read."""
     g = grant_of(who[1])
+    if how == "confined":
+        m = machine_me(me.user, active_only=False)
+        return (f"Message {p.get('id')} ({p.get('kind')}: {str(p.get('subject') or '')[:160]}) was not delivered: what your "
+                f"machines ask of that computer is handled in an enclosure, and only what is written to its machine box"
+                + (f" ({m.label})" if m else "") + " goes there. "
+                + (f"{me.label} is a session's box" if me.role not in SHARED_ROLES else
+                   "This one reached it another way (through a session's box, or too large to be taken in one pass)")
+                + ". No agent read it. Send it to the machine box, naming the project (`--for "
+                + (key or "<project>") + "`). An answer to a message that session sent you is delivered: `--re <its id>`.")
     return (f"Message {p.get('id')} ({p.get('kind')}: {str(p.get('subject') or '')[:160]}) was not delivered: it is meant for "
             + (f"project {key}" if key else "the computer itself (no project named)")
             + f", which {me.label} does not take from your machines. No agent read it. It takes: {grant_text(g)}. "
@@ -2497,6 +2554,42 @@ def refuse_waiting(y: "Me", store, project: str, w: dict, p: dict, who: tuple[st
         send_payload(y, w["pid"], w["peer"], project, f"not delivered: {p.get('subject', '')}"[:200],
                      refusal_text(y, who, p, key), "ack", w["msg_id"], False)
     return True
+
+
+def confined_request(person: dict, p: dict, rights: str | None, profile: str | None = None) -> bool:
+    """Whether a message of a confined person's machine is one for its enclosure: what an agent would be handed (not
+    the tool's own kinds), from a sender whose messages are not only archived, and no answer to what a session of this
+    computer wrote (that answer is the session's; with `profile`, only that session's own count)."""
+    if not confined(person) or rights in (None, "archive") or p.get("kind") in TOOL_KINDS + ("ack", "revoke"):
+        return False
+    owner = ((Local(MACHINE_PROFILE).load("state.json", {}) or {}).get("sent_by") or {}).get(str(p.get("re") or "")) or {}
+    return not (owner.get("profile") and not owner.get("confined") and profile in (None, owner["profile"]))
+
+
+def confined_take(y: "Me", store, project: str, w: dict, p: dict, keep) -> bool:
+    """A confined person's request waiting in box `y` (untaken): taken in the box's name for its enclosure, kept in the
+    box's log as `confined`, never handed to a session. For the daemon; `keep()` records its job once the message is
+    held, before it is consumed. True when this call took it."""
+    env, handle = take_for(y, store, project, w, "confined")
+    if env is None:
+        return False
+    keep()
+    y.local.append_log({"dir": "in", "id": w["msg_id"], "peer": w["pid"], "status": "confined", "at": iso(), "payload": p})
+    y.local.update("state.json", lambda st, i=w["msg_id"]: st.setdefault("seen", {}).__setitem__(i, "confined"))
+    if w["src"] == "gateway":
+        gateway(w.get("gw") or gw_of(y).url).done(y, [w["entry"]], {w["entry"]: "confined"})
+    else:
+        finish_for(y, store, w, handle)
+    return True
+
+
+def note_confined(msg_id: str, person: str, key: str | None) -> None:
+    """An answer an enclosure gave to a person's machine: what that machine answers to it (`--re`) goes on in the same
+    enclosure, for the same project, whatever project its sender works on. Kept with `sent_by`, in the machine box."""
+    m = machine_me(None, active_only=False)
+    if m:
+        m.local.update("state.json", lambda st: st.setdefault("sent_by", {}).__setitem__(
+            msg_id, {"profile": None, "confined": {"person": person, "project": key}, "at": time.time()}))
 
 
 def peer_find(local: Local, key: str) -> tuple[str, dict]:
@@ -2603,7 +2696,7 @@ RECEIPT_TTL_S = max(float(os.environ.get("MMBOX_RECEIPT_DAYS", "7")) * 86400, EX
 ALERT_KEEP_S = float(os.environ.get("MMBOX_ALERT_DAYS", "30")) * 86400
 TIDY_EVERY_S = 600
 FINAL = ("execute", "ask", "archived", "rejected", "expired", "interrupted", "done", "tombstone", "consumed", "introduced",
-         "pinged", "pong", "notice", "forwarded", "purged", "relayed", "answer", "refused", "granted")
+         "pinged", "pong", "notice", "forwarded", "purged", "relayed", "answer", "refused", "granted", "confined")
 
 
 def apply_retire(q: dict, p: dict) -> None:
@@ -2808,6 +2901,19 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
             wide["p"] = peers_load(me.local, scoped=False) if people_conf() else peers
         return wide["p"]
 
+    def for_enclosure(peer: dict, env: dict, via: str | None = None) -> bool:
+        """A request of a confined person waiting in a shared box: left there for the daemon, which has it handled in
+        that person's enclosure. No session takes it, whatever its rights."""
+        if me.role not in ("machine", "project") or action == "purge" or peer.get("local_profile") or not people_conf() \
+                or not (who := person_of(peers, peer)) or not confined(who[1]):
+            return False
+        try:
+            p = open_envelope(me, peer, env)
+        except (ValueError, KeyError, TypeError):
+            return False  # the ordinary pass rejects it
+        net = service_rights(via) if via else None
+        return confined_request(who[1], p, net or rights_of(peers, peer)) and scope_verdict(me.conf, who[1], p)[0]
+
     def handle(mid: str, peer: dict, msg_id: str, env: dict, age: float, interrupted: bool, t_won: float,
                via: str | None = None) -> dict | None:
         """One message taken by this identity: the item to hand over (logged first), or None when too slow."""
@@ -2879,6 +2985,11 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
                 item["orig_rights"] = (rights_of(peers if oid in peers else every(), osrc) if osrc else None) or "ask"
                 if osrc and (who := person_of(every(), osrc)):  # a person's message: its scope goes with it
                     item["person"] = person_note(who, project_key(fw0.get("project")) or session_key(me))
+                    orig = fw0.get("original") if isinstance(fw0.get("original"), dict) else {}
+                    if confined_request(who[1], orig, item["orig_rights"]):
+                        # written to a session's box and relayed from it: its enclosure reads the machine box only
+                        status, item["reason"] = "refused", "its person is confined: handled in its enclosure, from the machine box"
+                        refused.append((oid, str(orig.get("id") or msg_id), orig, who, item["person"].get("project"), "confined"))
             else:
                 net = service_rights(via) if via and not peer.get("local_profile") and not peer.get("operator") else None
                 if net:  # the network's own setting wins for what comes through it (`rights @<service> …`)
@@ -2900,7 +3011,13 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
                     item["person"] = person_note(who, key)
                     if not allowed and status != "archived":
                         status, item["reason"] = "refused", why
-                        refused.append((mid, msg_id, p, who, key))
+                        refused.append((mid, msg_id, p, who, key, None))
+                    elif status != "archived" and confined_request(
+                            who[1], p, net or r, None if me.role in ("machine", "project") else me.local.profile):
+                        # a confined person: what it asks is its enclosure's (the daemon takes it in the machine box or
+                        # its project's box), never an agent's of a session
+                        status, item["reason"] = "refused", "its person is confined: handled in its enclosure, from the machine box"
+                        refused.append((mid, msg_id, p, who, key, "confined"))
             item.update(status=status, payload=p, relation=relation(mine, p.get("host")), age_s=round(age),
                         stale=age > EXPIRE_S)
         else:
@@ -2954,6 +3071,9 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
             if select is None and age > EXPIRE_S:
                 stale.append(msg_id)  # backlog: the user decides (process or purge), never handed over on its own
                 continue
+            if me.role in ("machine", "project") and confined((person_of(peers, peer) or (None, None))[1]) \
+                    and for_enclosure(peer, store.get_json(f"{folder}/{name}") or {}):
+                continue  # a confined person's request: the daemon's
             state, own, found = claim(me, store, project, mid, msg_id, action)
             if state == "consumed":
                 seen[msg_id] = "tombstone"
@@ -3015,6 +3135,8 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
                 lconf = announce.load("config.json", {}) or {}
                 if not box_in_scope(who[1], lconf):
                     continue  # a session in a folder of the same name that this person does not reach: not its message
+            if not e.get("taken") and for_enclosure(peer, env, gw.url):
+                continue  # a confined person's request: the daemon's, for that person's enclosure
             if age > RECEIPT_TTL_S:
                 continue  # trimmed by the housekeeping
             if select is None and age > EXPIRE_S and not e.get("taken"):
@@ -3105,12 +3227,13 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
             "rights": g.get("rights") if g.get("rights") in RIGHTS else "ask", "all": g.get("all") is True,
             "computer": g.get("computer") is True, "at": p.get("ts"),
             "projects": [k for x in (g.get("projects") if isinstance(g.get("projects"), list) else [])[:200] if (k := project_key(x))],
-            "hosts": [str(h)[:120] for h in (g.get("hosts") if isinstance(g.get("hosts"), list) else [])[:100]]}})
-    for mid, msg_id, p, who, key in refused:
-        q = fresh.get(mid) or peers.get(mid)
+            "hosts": [str(h)[:120] for h in (g.get("hosts") if isinstance(g.get("hosts"), list) else [])[:100]],
+            **({"confined": True} if g.get("confined") is True else {})}})
+    for mid, msg_id, p, who, key, how in refused:
+        q = fresh.get(mid) or peers.get(mid) or (every().get(mid) if how else None)
         if q and not q.get("revoked_by_peer") and p.get("kind") not in ("ack", "revoke"):  # never a notice about a notice
-            send_payload(me, mid, q, project, f"not delivered: {p.get('subject', '')}"[:200], refusal_text(me, who, p, key),
-                         "ack", msg_id, False)
+            send_payload(me, mid, q, project, f"not delivered: {p.get('subject', '')}"[:200],
+                         refusal_text(me, who, p, key, how), "ack", msg_id, False)
     if me.role == "machine" and people_conf() and out:
         grants_sync(me)  # a machine whose client we now know reads it is told what this computer takes from it
     if notify_sender:
@@ -6253,8 +6376,57 @@ def person_machine(m: "Me", key: str) -> tuple[str, dict]:
     return pid, q
 
 
+def daemon_module():
+    """client/mmbox_daemon.py (the daemon, its enclosures' agent), beside this file, bound to this client; None with
+    an older clone."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import mmbox_daemon
+    except ImportError:
+        return None
+    mmbox_daemon.M = mmbox_daemon.M or sys.modules[__name__]
+    return mmbox_daemon
+
+
+def confine_checked(c: dict) -> dict:
+    """A `confine` record as its user gave it: its paths absolute, existing, and none that an enclosure never takes
+    (the home folder, the mailbox's own files); turned on only where an enclosure can be made."""
+    C = confine_module()
+    if c["on"]:
+        ok, why = C.available() if C else (False, "this client has no mmbox_confine.py: update it (skill mmbox-update)")
+        if not ok:
+            die(f"not confined: {why}")
+    for k in ("ssh_keys", "ro", "rw"):
+        out = []
+        for f in c[k]:
+            path = os.path.abspath(os.path.expanduser(f))
+            if C and (bad := C.refused_path(path, [str(base_dir())])):
+                die(f"{path}: {bad}")
+            if not os.path.exists(path):
+                die(f"{path}: no such file or folder on this computer")
+            if k == "ssh_keys" and not os.path.isfile(path):
+                die(f"{path}: an SSH key is given by its private file (its .pub and its -cert.pub beside it follow)")
+            if path not in out:
+                out.append(path)
+        c[k] = out
+    return c
+
+
+def confine_text(rec: dict) -> str:
+    """How what a person asks is handled, in one sentence."""
+    c = rec["confine"]
+    if not c["on"]:
+        return "by the sessions of the projects it reaches, with this user's own access"
+    given = ([f"{len(c['ssh_keys'])} SSH key(s)"] if c["ssh_keys"] else []) + (["the SSH agent"] if c["ssh_agent"] else []) \
+        + (["variables from a command"] if c["env_cmd"] else []) + ([f"{len(c['env'])} variable(s)"] if c["env"] else []) \
+        + ([f"the project's memory ({'read-only' if c['memory'] == 'ro' else 'read and write'})"] if c["memory"] != "no" else []) \
+        + ([f"{len(c['ro']) + len(c['rw'])} other path(s)"] if c["ro"] or c["rw"] else [])
+    return ("in an enclosure (bubblewrap) that sees the project's folder"
+            + (", " + ", ".join(given) if given else "") + "; never by a session")
+
+
 def person_show(k: str, rec: dict, peers: dict) -> dict:
-    return {"id": k, **rec, "reaches": scope_text(rec), "grant": grant_of(rec),
+    return {"id": k, **rec, "reaches": scope_text(rec), "grant": grant_of(rec), "handled": confine_text(rec),
             "machines": [{"id": i, "alias": (peers.get(i) or {}).get("alias"), "label": (peers.get(i) or {}).get("label"),
                           "user": (peers.get(i) or {}).get("user"), "fingerprint": (peers.get(i) or {}).get("fingerprint"),
                           "host": ((peers.get(i) or {}).get("last_host") or {}).get("hostname"), "paired": i in peers,
@@ -6298,7 +6470,8 @@ def cmd_person(a, local: Local):
             print("no person on this computer: every paired machine has its own rights and reaches every project "
                   "(`mmbox.py person add <id> --machine <peer>` sets a colleague's machines apart)")
         for r in rows:
-            print(f"- {r['id']}: {r['name'] or r['id']} · {r['rights']} · reaches: {r['reaches']}")
+            print(f"- {r['id']}: {r['name'] or r['id']} · {r['rights']} · reaches: {r['reaches']}"
+                  + (" · confined" if r["confine"]["on"] else ""))
             print("  machines: " + (", ".join(f"{x['alias'] or x['id']}" + ("" if x["paired"] else " (no longer paired)")
                                               for x in r["machines"]) or "none yet"))
         free = [q.get("alias") for pid, q in peers.items() if not q.get("introduced_by") and not q.get("revoked_at")
@@ -6323,6 +6496,7 @@ def cmd_person(a, local: Local):
             print(json.dumps(r, ensure_ascii=False, indent=1))
             return
         print(f"{k}: {r['name'] or k}\n  handled as: {r['rights']} (within its scope)\n  reaches here: {r['reaches']}")
+        print(f"  what it asks is handled {r['handled']}" + (f" (`person confine {k}` shows what it sees)" if r["confine"]["on"] else ""))
         print(f"  its machines are told: {grant_text(r['grant'])}")
         for x in r["machines"]:
             print(f"  machine {x['alias'] or x['id']} ({x['id']}, user {x['user']}, host {x['host'] or '?'}, fingerprint "
@@ -6359,8 +6533,11 @@ def cmd_person(a, local: Local):
         except ValueError as e:
             die(f"not JSON: {e}")
         if not isinstance(new, dict):
-            die("a JSON object: {name, rights, machines, scope {all, computer, projects, folders}, mandate, hosts}")
+            die("a JSON object: {name, rights, machines, scope {all, computer, projects, folders}, mandate, hosts, confine}")
+        if "confine" not in new and k in people:
+            new["confine"] = people[k]["confine"]  # a console that does not know it yet leaves it as it is
         new = person_clean(new)
+        new["confine"] = confine_checked(new["confine"])
         for i in new["machines"]:
             if i not in peers or peers[i].get("introduced_by"):
                 die(f"{i} is no machine paired with this computer")
@@ -6405,6 +6582,8 @@ def cmd_person(a, local: Local):
         before = people_change(det)
         print("detached: each keeps its pairing, with its own rights again, and reaches every project of this computer")
         return done(k, before)
+    if cmd == "confine":
+        return person_confine(a, k, people[k], done)
     if cmd == "rights":
         return done(k, people_change(lambda pp: pp[k].update(rights=a.rights, updated=iso())))
     if cmd == "rename":
@@ -6447,6 +6626,64 @@ def cmd_person(a, local: Local):
             pp[k].update(scope=s, updated=iso())
         return done(k, people_change(sc))
     die(f"unknown: person {cmd}")
+
+
+def person_confine(a, k: str, rec: dict, done) -> None:
+    """`person confine <id>`: whether what that person asks is handled in an enclosure, what the enclosure is given,
+    what it would see (the default), a check with its agent (--check), a shell inside (--shell)."""
+    c = confine_clean(rec["confine"])
+    onoff = lambda v, cur: cur if v is None else v == "on"
+    changed = any(getattr(a, f) for f in ("on", "off", "add_ssh_key", "remove_ssh_key", "add_env", "remove_env", "add_ro",
+                                          "remove_ro", "add_rw", "remove_rw", "ssh_agent", "ssh_config", "memory",
+                                          "instructions", "skills", "git", "login", "minutes")) \
+        or a.env_cmd is not None or a.model is not None
+    if changed:
+        if a.on and a.off:
+            die("--on or --off")
+        full = lambda xs: [os.path.abspath(os.path.expanduser(x)) for x in xs or []]
+        for key, add, rm in (("ssh_keys", a.add_ssh_key, a.remove_ssh_key), ("ro", a.add_ro, a.remove_ro),
+                             ("rw", a.add_rw, a.remove_rw)):
+            c[key] = [x for x in c[key] if x not in full(rm)] + [x for x in full(add) if x not in c[key]]
+        c["env"] = [x for x in c["env"] if x not in (a.remove_env or [])] + [x for x in a.add_env or [] if x not in c["env"]]
+        c.update(on=True if a.on else False if a.off else c["on"], ssh_agent=onoff(a.ssh_agent, c["ssh_agent"]),
+                 ssh_config=onoff(a.ssh_config, c["ssh_config"]), instructions=onoff(a.instructions, c["instructions"]),
+                 skills=onoff(a.skills, c["skills"]), git=onoff(a.git, c["git"]), memory=a.memory or c["memory"],
+                 login=a.login or c["login"], minutes=a.minutes or c["minutes"],
+                 env_cmd=c["env_cmd"] if a.env_cmd is None else a.env_cmd, model=c["model"] if a.model is None else a.model)
+        c = confine_checked(confine_clean(c))
+        done(k, people_change(lambda pp: pp[k].update(confine=c, updated=iso())))
+        rec = people_conf()[k]
+    D = daemon_module()
+    keys = scope_projects(rec)
+    key = project_key(a.project) if a.project else (keys[0] if keys else None)
+    if a.project and not project_in_scope(rec, key):
+        die(f"project {a.project} is outside what `{k}` reaches here ({scope_text(rec)})")
+    if a.shell:
+        if not D:
+            die("the shell needs mmbox_daemon.py beside mmbox.py (a full clone of the client: mmbox-install)")
+        sys.exit(D.confined_shell(k, rec, key))
+    print(f"{k}: what {rec['name'] or k} asks is handled {confine_text(rec)}")
+    if not rec["confine"]["on"] and not a.check:
+        print(f"  `mmbox.py person confine {k} --on` confines it; choose first what its enclosure gets (--add-ssh-key, "
+              f"--ssh-agent on, --env-cmd, --memory, --add-ro, --add-rw), `--check` tries it")
+    if not D:
+        print("  (what it would see: needs mmbox_daemon.py beside mmbox.py)")
+        return
+    c = rec["confine"]
+    print(f"  agent: Claude Code" + (f", model {c['model']}" if c["model"] else "") + f" · cut after {c['minutes']} min · "
+          + ("its own login, made inside" if c["login"] == "own" else "this computer's login of it"))
+    res = D.confined_check(k, rec, key, answer=bool(a.check))
+    print(f"  for {('project ' + key) if key else 'this computer itself (no project in its scope)'}, its enclosure sees:")
+    for ln in res["lines"]:
+        print("    " + ln)
+    if a.check:
+        print(f"  CHECK {'ok' if res['ok'] else 'FAILED'}: its agent " + (f"answered {res['answer']!r}" if res["ok"] else
+              f"did not answer ({res['answer'] or 'see the problems above'})"))
+    if rec["confine"]["on"] and not D.control_state()["running"]:
+        print("  WARNING: this computer's daemon does not run: what this person asks waits until it does (`mmbox.py daemon "
+              "up`; `daemon install` keeps it running)")
+    if a.check and not res["ok"]:
+        sys.exit(1)
 
 
 def pair_person(me: "Me", pend: dict, mid: str) -> str:
@@ -8851,6 +9088,15 @@ def selftest() -> None:
     assert box_in_scope(person_clean({"scope": {"all": True}}), {"work_project": "taxes"})
     assert not box_in_scope(person_clean({}), {"work_project": "ready"}) and person_clean({})["rights"] == "ask"
     assert grant_of(None) == {"cleared": True} and "ready" in grant_text({"rights": "execute", "projects": ["ready"]})
+    # confined: what a person asks is its enclosure's, never a session's; an answer to a session is the session's
+    assert alex["confine"]["on"] is False and alex["confine"]["memory"] == "ro" and not confined(alex)
+    shut = person_clean({"rights": "execute", "confine": {"on": True, "env": ["OK_1", "bad name"], "minutes": 99999,
+                                                          "memory": "x", "ssh_keys": ["~/.ssh/k"]}})
+    assert confined(shut) and shut["confine"]["env"] == ["OK_1"] and shut["confine"]["minutes"] == CONFINE_MINUTES[1]
+    assert shut["confine"]["memory"] == "ro" and grant_of(shut).get("confined") is True and "confined" not in grant_of(alex)
+    assert confined_request(shut, {"kind": "task"}, "execute") and confined_request(shut, {"kind": "request"}, "ask")
+    assert not confined_request(shut, {"kind": "task"}, "archive") and not confined_request(shut, {"kind": "grant"}, "execute")
+    assert not confined_request(alex, {"kind": "task"}, "execute") and "enclosure" in grant_text(grant_of(shut))
     sig = sk1.sign(b"x")
     sk1.public_key().verify(sig, b"x")
     try:
@@ -9900,6 +10146,35 @@ def main():
     x.add_argument("--remove-folder", action="append", metavar="FOLDER")
     x.add_argument("--computer", choices=("on", "off"), help="the computer itself: what names no project, its daemon")
     x.add_argument("--all", choices=("on", "off"), help="no limit: every project, the computer itself")
+    x = pps.add_parser("confine", help="have what it asks handled in an enclosure (bubblewrap), never by a session; "
+                                        "choose what that enclosure gets; without option: what it sees")
+    x.add_argument("id")
+    x.add_argument("--on", action="store_true", help="confine: the daemon answers its requests in the enclosure")
+    x.add_argument("--off", action="store_true", help="back to the sessions of the projects it reaches")
+    x.add_argument("--add-ssh-key", action="append", metavar="FILE", help="a private key it may use (its .pub and "
+                   "-cert.pub follow); repeatable")
+    x.add_argument("--remove-ssh-key", action="append", metavar="FILE")
+    x.add_argument("--ssh-agent", choices=("on", "off"), help="your SSH agent: it signs with every key the agent holds")
+    x.add_argument("--ssh-config", choices=("on", "off"), help="your ~/.ssh/config, with any SSH access (default on)")
+    x.add_argument("--add-env", action="append", metavar="NAME", help="a variable of the daemon's own environment")
+    x.add_argument("--remove-env", action="append", metavar="NAME")
+    x.add_argument("--env-cmd", metavar="COMMAND", help="a command that prints NAME=value lines (your secrets manager's "
+                   "export): run as you, outside, each time an enclosure starts; '' removes it")
+    x.add_argument("--memory", choices=CONFINE_MEMORY, help="your agents' memory of the project (default ro)")
+    x.add_argument("--instructions", choices=("on", "off"), help="your instructions to your agents (default on)")
+    x.add_argument("--skills", choices=("on", "off"), help="your agents' skills (default on)")
+    x.add_argument("--git", choices=("on", "off"), help="your git identity and settings (default on)")
+    x.add_argument("--add-ro", action="append", metavar="PATH", help="another file or folder, read-only; repeatable")
+    x.add_argument("--remove-ro", action="append", metavar="PATH")
+    x.add_argument("--add-rw", action="append", metavar="PATH", help="another file or folder, read and write")
+    x.add_argument("--remove-rw", action="append", metavar="PATH")
+    x.add_argument("--login", choices=CONFINE_LOGIN, help="its agent's login: this computer's as it is when an enclosure "
+                   "starts (default), or its own, made once inside (--shell)")
+    x.add_argument("--model", help="its agent's model ('' for the default)")
+    x.add_argument("--minutes", type=int, help=f"a request's agent is cut after this long (default {CONFINE_MINUTES[0]})")
+    x.add_argument("--project", help="for what follows: the project whose folder it sees (default: its scope's first)")
+    x.add_argument("--check", action="store_true", help="make the enclosure and have its agent answer one word")
+    x.add_argument("--shell", action="store_true", help="a shell inside, on this terminal: look around, log its agent in")
     x = pps.add_parser("mandate", help="your standing instruction about this person, shown with each of its messages")
     x.add_argument("id")
     x.add_argument("text", nargs="?", help=f"{MANDATE_MAX} characters at most (default: standard input)")

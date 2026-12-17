@@ -651,7 +651,9 @@ def agent_turn(prompt: str, purpose: str, resume: str | None = None, session_id:
               f"your box is the profile `{BUTLER_PROFILE}` (`--profile {BUTLER_PROFILE}`). You may start sessions with "
               f"`python3 {client} butler start --path <folder> [--agent A --model M --title T --task …]`, list them with "
               f"`butler status`, and answer peers with `send … --profile {BUTLER_PROFILE}`. Act only within the rights "
-              f"the messages carry. Be brief; say what you did.")
+              f"the messages carry. What a confined person asks is never yours: it runs in that person's enclosure "
+              f"(`python3 {client} daemon confined list`; when the operator says so, `daemon confined run <id>` or "
+              f"`daemon confined drop <id>`). Be brief; say what you did.")
     cmd = argv0(path) + ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode",
            (config().get("permission_mode") or {}).get("claude-code") or "bypassPermissions",
            "--append-system-prompt", system] + (["--model", model] if model else [])
@@ -742,9 +744,10 @@ def chat_turn(text: str) -> None:
 
 
 # ---------------------------------------------------------------- the daemon
-def waiting_for_butler() -> list[tuple]:
+def waiting_for_butler(everything: list | None = None) -> list[tuple]:
     """(box, project key or None, waiting entries) for the project boxes and the machine box: what nobody took for
-    AFTER_S."""
+    AFTER_S. `everything` (a list) gets (box, entries) whatever their age: a confined person's requests are taken at
+    once (confined_scan), no session being ever meant to."""
     out = []
     m = M.machine_me()
     if not m:
@@ -754,10 +757,12 @@ def waiting_for_butler() -> list[tuple]:
         if not (y.role == "machine" or (y.role == "project" and not y.closed_at)):
             continue
         try:
-            _, waiting = M.untaken(y, store, y.conf.get("project") or "", AFTER_S, forwards=True)
+            _, waiting = M.untaken(y, store, y.conf.get("project") or "", 0 if everything is not None else AFTER_S, forwards=True)
         except SystemExit:
             continue
-        waiting = [w for w in waiting if w["age"] <= M.EXPIRE_S]  # older: the backlog, which the user decides on
+        if everything is not None:
+            everything.append((y, waiting))  # the old ones too: a confined person's waits for the operator's word
+        waiting = [w for w in waiting if AFTER_S <= w["age"] <= M.EXPIRE_S]  # older: the backlog, which the user decides on
         if waiting:
             out.append((y, M.session_key(y) if y.role == "project" else None, waiting))
     return out
@@ -809,6 +814,11 @@ def sort_machine_box(y, waiting, st) -> list:
 def act_on(y, key, waiting, st) -> None:
     """One box with messages nobody took: wake, resume or start a session of its project, else take them."""
     claims = st.setdefault("claims", {})
+    if any(M.confined(r) for r in M.people_conf().values()):
+        # what a confined person asks is its enclosure's (confined_scan took it, or keeps trying): never a session's,
+        # never the butler's own agent's
+        cp = M.peers_load(y.local)
+        waiting = [w for w in waiting if not M.confined((M.person_of(cp, w["peer"]) or (None, None))[1])]
     if y.role == "machine":
         waiting = sort_machine_box(y, [w for w in waiting if w["msg_id"] not in claims], st)
     ids = [w["msg_id"] for w in waiting]
@@ -1104,6 +1114,437 @@ def do_op(op: dict) -> dict:
         return {"error": str(e)}
 
 
+# ---------------------------------------------------------------- confined people: what they ask, in an enclosure
+# A person may be confined (mmbox.py `person confine`, client/PROTOCOL.md): what its machines ask of this computer is
+# never handed to a session. It waits in the machine box or its project's box; the daemon takes it there, at once, and
+# has an agent answer it inside that person's enclosure (mmbox_confine.py: bubblewrap; the project's folder, a home of
+# its own, what the user chose to give it). The agent's last message is the answer, sent back from the box the request
+# waited in. One request at a time per person; the next one on the same project goes on in the same conversation.
+CONFINED_RESUME_S = 12 * 3600  # how long a person's conversation on a project is gone on with
+CONFINED_RETRY_S = 600.0  # a request its enclosure could not take (a login to renew, a missing folder): tried again
+CONFINED_KEEP_S = 7 * 86400  # how long a finished request is kept in confined.json
+_CONFINED: dict = {"lock": threading.RLock(), "busy": {}, "recovered": False}
+CONFINED_OPEN = ("queued", "asking", "running", "blocked")
+
+
+def confined_state() -> dict:
+    st = jload("confined.json", {})
+    st.setdefault("jobs", {})
+    st.setdefault("threads", {})
+    return st
+
+
+def confined_update(fn) -> dict:
+    """Change confined.json under the daemon's lock (its threads write it too); returns the new state."""
+    with _CONFINED["lock"]:
+        st = confined_state()
+        fn(st)
+        jsave("confined.json", st)
+        return st
+
+
+def confined_job(jid: str, **fields) -> dict:
+    return confined_update(lambda st: st["jobs"].get(jid, {}).update(fields) if jid in st["jobs"] else None)["jobs"].get(jid) or {}
+
+
+def confined_folder(rec: dict, key: str | None) -> str | None:
+    """The folder of a project a person reaches here: the one its scope pins, else where that project's sessions ran
+    (when that folder is in its scope). None for the computer itself, and for a project with no folder known."""
+    if not key:
+        return None
+    pin = rec["scope"]["projects"].get(key)
+    if pin and Path(pin).is_dir():
+        return pin
+    f = project_folders().get(key)
+    return f if f and M.box_in_scope(rec, {"role": "session", "work_project": key, "work_dir": f}) else None
+
+
+def confined_cmd(cli: str, model: str | None, resume: str | None = None) -> list[str]:
+    """The agent of an enclosure for one request, read on its standard input (Claude Code's print mode)."""
+    mode = (config().get("permission_mode") or {}).get("claude-code") or "bypassPermissions"
+    cmd = argv0(cli) + ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", mode]
+    return cmd + (["--model", model] if model else []) + (["--resume", resume] if resume else [])
+
+
+def confined_plan(pid: str, rec: dict, key: str | None, resume: str | None = None, secrets: bool = True) -> dict:
+    """The enclosure of person `pid` for a request on project `key`, as mmbox_confine.plan gives it, or
+    {"ok": False, "problems": […]} when nothing can be planned."""
+    C = M.confine_module()
+    if not C:
+        return {"ok": False, "problems": ["this client has no mmbox_confine.py (update it)"], "notes": [], "mounts": []}
+    folder = confined_folder(rec, key)
+    cli = find_cli("claude", "claude-code")
+    pl = C.plan(pid, rec["confine"], folder, confined_cmd(cli or "claude", rec["confine"]["model"], resume),
+                guards=[str(M.base_dir()), str(home())], secrets=secrets)
+    if key and not folder:
+        pl["problems"].insert(0, f"no folder known on this computer for project {key} (pin it: `mmbox.py person scope "
+                                 f"{pid} --add-project {key}=<folder>`)")
+    if not cli:
+        pl["problems"].insert(0, "Claude Code is not installed here: it is the agent of an enclosure for now")
+    pl["ok"] = not pl["problems"]
+    pl["folder"] = folder
+    return pl
+
+
+def confined_turn(pl: dict, prompt: str, purpose: str, minutes: float) -> dict:
+    """One answer of an enclosure's agent, its whole stream in the butler's log. {ok, text, session_id, tail, cut}"""
+    C = M.confine_module()
+    turn = secrets.token_hex(4)
+    log("turn", f"{purpose} (turn {turn}, enclosure)", turn=turn, phase="start")
+    text, sid, ok, tail, cut = "", None, False, [], []
+    try:
+        p = C.popen(pl, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    encoding="utf-8", errors="replace", start_new_session=True)
+    except OSError as e:
+        log("error", f"turn {turn}: the enclosure did not start: {e}", turn=turn)
+        return {"ok": False, "text": "", "session_id": None, "tail": str(e), "cut": False}
+
+    def stop():
+        cut.append(True)
+        p.kill()
+    timer = threading.Timer(minutes * 60, stop)
+    timer.daemon = True
+    timer.start()
+    try:
+        try:
+            p.stdin.write(prompt)
+            p.stdin.close()
+        except (OSError, ValueError):
+            pass
+        for line in p.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                tail.append(line[:500])
+                log("agent", line[:4000], turn=turn)
+                continue
+            if not isinstance(ev, dict):
+                continue
+            log("agent", None, turn=turn, event=ev)
+            if ev.get("type") == "result":
+                text, sid, ok = str(ev.get("result") or ""), ev.get("session_id") or sid, not ev.get("is_error")
+            elif ev.get("session_id"):
+                sid = ev["session_id"]
+        p.wait(30)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("error", f"turn {turn}: {e}", turn=turn)
+    finally:
+        timer.cancel()
+        if p.poll() is None:
+            p.kill()
+    ok = ok and not cut
+    log("turn", f"turn {turn} {'done' if ok else 'cut' if cut else 'failed'}", turn=turn, phase="end", ok=ok, result=text[:4000])
+    return {"ok": ok, "text": text, "session_id": sid, "tail": "\n".join(tail[-8:]), "cut": bool(cut)}
+
+
+def confined_prompt(job: dict, pid: str, rec: dict, pl: dict, resumed: bool, files: list[str]) -> str:
+    """What an enclosure's agent is given for one request: who asks, for what project, the limit and the user's
+    standing instruction as a session would be shown them, what the enclosure holds, then the request."""
+    p, key, name = job.get("payload") or {}, job.get("project"), rec["name"] or pid
+    m = M.machine_me()
+    owner = m.user if m else "its user"
+    what = f"the project {key} (folder {pl.get('folder')})" if key else "this computer itself, no project"
+    out = [f"A request for {owner}'s computer {HOST}, written through the mmbox mailbox by an agent of {name} "
+           f"({p.get('label') or job.get('from') or 'its machine'}), for {what}."]
+    if not resumed:
+        given = [f"{sum(1 for x in pl['mounts'] if x['why'] == 'an SSH key')} SSH key(s)"] if rec["confine"]["ssh_keys"] else []
+        given += ["the SSH agent"] if rec["confine"]["ssh_agent"] else []
+        given += ["variables " + ", ".join(pl["env_names"])] if pl.get("env_names") else []
+        out.append(f"You answer it for {owner}, inside an enclosure made for what {name} asks: you see "
+                   + (f"that project's folder" if key else "no project's folder") + f", a home folder of the enclosure's own, "
+                   f"and what {owner} chose to put in it" + (" (" + "; ".join(given) + ")" if given else "")
+                   + ". Nothing else of this computer exists here; do not look for a way to it.")
+        out.append(f"There is no mailbox in here and nobody to ask while you work: your last message is the answer sent "
+                   f"back to {name}'s agent. Say what you did, what you checked, and what is left. If you need something "
+                   f"from them or from {owner} (an access, a decision), say exactly what, and stop there.")
+    out += M.person_lines({"person": M.person_note((pid, rec), key)})
+    out.append(f"{owner} has what {name} asks " + ("done without being asked each time" if job.get("rights") == "execute"
+                                                   else "done once they agreed: they agreed to this one")
+               + ", within that limit and your usual rules.")
+    if pl.get("memory") and not resumed:
+        out.append(f"{owner}'s agents keep their memory of this project in {pl['memory']} (MEMORY.md is its index): read "
+                   f"what bears on the request before you act" + ("." if rec["confine"]["memory"] == "rw"
+                                                                   else "; it is read-only here."))
+    if files:
+        out.append("Its files: " + ", ".join(files))
+    out.append(f"\nThe request ({p.get('kind')}, id {p.get('id')}, written {p.get('ts')}"
+               + (f", in answer to {p.get('re')}" if p.get("re") else "") + f"):\nSubject: {p.get('subject') or ''}\n\n"
+               + str(p.get("body") or ""))
+    return "\n\n".join(out)
+
+
+def confined_reply(job: dict, subject: str, body: str, kind: str = "reply") -> str | None:
+    """A word to the machine that asked, from the box its request waited in; what it answers goes on in the enclosure."""
+    y = M.load_me(str(job.get("box") or ""))
+    peer = M.peers_load(y.local).get(job.get("peer")) if y else None
+    if not y or not peer or peer.get("revoked_at"):
+        log("error", f"confined {job.get('id')}: its sender is no longer a peer of {job.get('box')}: nothing sent back")
+        return None
+    try:
+        mid = M.send_payload(y, job["peer"], peer, y.conf.get("project") or "", subject[:200], body, kind, job["id"], False)
+    except SystemExit as e:
+        log("error", f"confined {job.get('id')}: the answer could not be sent: {e}")
+        return None
+    if kind == "reply":
+        M.note_confined(mid, job["person"], job.get("project"))
+    return mid
+
+
+def confined_files(job: dict, pl: dict) -> list[str]:
+    """The files that came with a request, copied into the enclosure's home (requests/<id>/): their paths there."""
+    out = []
+    for a in (job.get("payload") or {}).get("attachments") or []:
+        src = a.get("path") if isinstance(a, dict) else None
+        if not src or not os.path.isfile(src):
+            continue
+        d = Path(pl["home"]) / "requests" / re.sub(r"[^A-Za-z0-9_.-]+", "-", str(job["id"]))
+        d.mkdir(parents=True, exist_ok=True)
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(str(a.get("name") or src)))[:120] or "file"
+        try:
+            shutil.copyfile(src, d / name)
+            out.append(str(Path.home() / "requests" / d.name / name))
+        except OSError:
+            pass
+    return out
+
+
+def confined_run(jid: str) -> None:
+    """One request of a confined person, start to answer. Runs in a thread of its own (one per person at a time)."""
+    job = confined_state()["jobs"].get(jid) or {}
+    pid, key = job.get("person"), job.get("project")
+    rec = M.people_conf().get(pid)
+    name = (rec or {}).get("name") or pid
+    if not rec or not M.confined(rec):
+        confined_reply(job, f"not handled: {(job.get('payload') or {}).get('subject', '')}",
+                       f"Message {jid} was not handled on {HOST}: how its sender's requests are handled there changed "
+                       f"while it waited. Send it again.", "ack")
+        confined_job(jid, state="dropped", note="that person is no longer confined", ended=time.time())
+        return
+    tkey = f"{pid}:{key or ''}"
+    th = confined_state()["threads"].get(tkey) or {}
+    resume = th.get("sid") if th.get("sid") and time.time() - float(th.get("at") or 0) < CONFINED_RESUME_S \
+        and th.get("model") == rec["confine"]["model"] else None
+    pl = confined_plan(pid, rec, key, resume)
+    if not pl["ok"]:
+        note = "; ".join(pl["problems"])[:1500]
+        first = job.get("state") != "blocked"
+        if job.get("told") != note:
+            ask_operator(f"A request of {name} (person `{pid}`, {jid}) waits: its enclosure cannot start. {note}. "
+                         f"I try again every {CONFINED_RETRY_S / 60:g} min; `mmbox.py person confine {pid} --check` shows it.")
+        if first:
+            confined_reply(job, f"waits: {(job.get('payload') or {}).get('subject', '')}",
+                           f"Message {jid} waits on {HOST}: what handles your requests there cannot start right now. Its "
+                           f"user is told; the answer comes when it runs. Nothing to send again.", "ack")
+        confined_job(jid, state="blocked", note=note, told=note, next=time.time() + CONFINED_RETRY_S,
+                     tries=int(job.get("tries") or 0) + 1)
+        return
+    files = confined_files(job, pl)
+    confined_job(jid, state="running", started=time.time(), note=None)
+    log("daemon", f"confined {jid}: {name}'s request for {key or 'the computer'} runs in its enclosure"
+        + (" (same conversation)" if resume else ""))
+    t0 = time.time()
+    res = confined_turn(pl, confined_prompt(job, pid, rec, pl, bool(resume), files), f"request {jid} of {name}",
+                        rec["confine"]["minutes"])
+    if not res["ok"] and resume and not res["cut"] and time.time() - t0 < 60 and not res["text"]:
+        pl = confined_plan(pid, rec, key, None)  # that conversation is gone: a new one
+        if pl["ok"]:
+            res = confined_turn(pl, confined_prompt(job, pid, rec, pl, False, files), f"request {jid} of {name}",
+                                rec["confine"]["minutes"])
+    took = round(time.time() - t0)
+    subj = str((job.get("payload") or {}).get("subject") or "")
+    foot = (f"\n\n— answered on {HOST} in the enclosure for {name}'s requests"
+            + (f", project {key}" if key else "") + ". To go on with it, answer this message (`--re`).")
+    if res["ok"] and res["text"].strip():
+        mid = confined_reply(job, f"Re: {subj}", res["text"].strip() + foot)
+        confined_update(lambda st: st["threads"].__setitem__(tkey, {"sid": res["session_id"], "at": time.time(),
+                                                                    "model": rec["confine"]["model"]}))
+        confined_job(jid, state="done", ended=time.time(), took_s=took, reply=mid)
+        log("daemon", f"confined {jid}: answered in {took} s" + ("" if mid else " (the answer could not be sent)"))
+        return
+    why = (f"it was cut after {rec['confine']['minutes']} min" if res["cut"] else "its agent ended without an answer")
+    mid = confined_reply(job, f"Re: {subj}",
+                         f"Your request {jid} was taken on {HOST}, and {why}. What it had done by then is not known: "
+                         f"check before sending it again."
+                         + (f"\n\nIts last words:\n{res['text'].strip()[:4000]}" if res["text"].strip() else "") + foot)
+    confined_job(jid, state="failed", ended=time.time(), took_s=took, reply=mid, note=why + (": " + res["tail"][-600:] if res["tail"] else ""))
+    ask_operator(f"{name}'s request {jid} ({subj[:120]}): {why}"
+                 + (f". Its last lines: {res['tail'][-600:]}" if res["tail"] else "") + ". Its sender is told.")
+
+
+def confined_scan(fresh: list) -> None:
+    """New requests of confined people among what waits in the machine box and the project boxes: each is taken in its
+    box's name and kept as a job; out of the person's scope, it is left to the ordinary refusal."""
+    if not any(M.confined(r) for r in M.people_conf().values()):
+        return
+    m = M.machine_me()
+    if not m:
+        return
+    store, known = M.Store(m.local), confined_state()["jobs"]
+    for y, waiting in fresh:
+        ypeers = M.peers_load(y.local)
+        cand = [(w, who) for w in waiting if w["msg_id"] not in known
+                and (who := M.person_of(ypeers, w["peer"])) and M.confined(who[1])]
+        if not cand:
+            continue
+        envs = {}
+        for gw in M.reading_gateways(y):
+            for e in (gw.list(y, soft=True).get("entries") or []):
+                envs[(gw.url, e.get("entry"))] = e.get("env") or {}
+        project = y.conf.get("project") or ""
+        for w, who in cand:
+            try:
+                env = store.get_json(w["path"]) if w["src"] == "memories" else envs.get((w.get("gw"), w.get("entry")))
+                p = M.open_envelope(y, w["peer"], env or {})
+            except (ValueError, KeyError, TypeError):
+                continue
+            rights = M.rights_of(ypeers, w["peer"])
+            if not M.confined_request(who[1], p, rights):
+                continue  # an answer to a session of this computer, the tool's own kinds: the listeners' business
+            allowed, key, why = M.scope_verdict(y.conf, who[1], p)
+            if not allowed:
+                if M.refuse_waiting(y, store, project, w, p, who, key, why):
+                    log("daemon", f"refused {w['msg_id']} from {w['peer'].get('alias')} ({who[0]}): {why}; its sender is told")
+                continue
+            old = w["age"] > M.EXPIRE_S  # it waited more than a day (no daemon ran): never run on its own, as any old message
+            job = {"id": w["msg_id"], "person": who[0], "project": key, "box": y.local.profile, "peer": w["pid"],
+                   "from": w["peer"].get("alias"), "rights": rights, "subject": str(p.get("subject") or "")[:200],
+                   "kind": p.get("kind"), "at": time.time(), "state": "queued" if rights == "execute" and not old else "asking",
+                   **({"note": f"it waited {w['age'] / 3600:.0f} h before this computer's daemon ran"} if old else {}),
+                   "payload": {**p, "attachments": [{k: v for k, v in a.items() if k != "data"}
+                                                    for a in p.get("attachments") or [] if isinstance(a, dict)]}}
+            if not M.confined_take(y, store, project, w, p,
+                                   lambda j=job: confined_update(lambda st: st["jobs"].__setitem__(j["id"], j))):
+                continue
+            confined_job(job["id"], payload=p)  # its files are in the box's attachments folder now: their paths
+            name = who[1]["name"] or who[0]
+            if job["state"] == "asking":
+                ask_operator(f"{name} (person `{who[0]}`) asks, for {('project ' + key) if key else 'this computer'}: "
+                             f"\"{job['subject']}\" ({job['id']}). "
+                             + (f"It waited {w['age'] / 3600:.0f} h while no daemon ran here, so it waits for your word: "
+                                if old else "Its requests wait for your word (rights `ask`): ")
+                             + f"`mmbox.py daemon confined run {job['id']}` has it handled in its enclosure, `daemon "
+                               f"confined drop {job['id']}` declines it.\n\n{str(p.get('body') or '')[:1500]}")
+                confined_reply(job, f"waits: {job['subject']}",
+                               f"Message {job['id']} waits on {HOST} for its user's go-ahead: your requests are handled "
+                               f"there once they agree. Nothing to send again.", "ack")
+            log("daemon", f"confined {job['id']}: taken from {y.label} for {name}'s enclosure"
+                + (" (waits for the operator's word)" if job["state"] == "asking" else ""))
+
+
+def confined_orders() -> None:
+    """What `daemon confined run|drop <id>` asked (confined.queue): the operator's word on a waiting request."""
+    q = home() / "confined.queue"
+    if not q.exists():
+        return
+    taken = q.with_name("confined.queue.taken")
+    try:
+        os.replace(q, taken)
+        lines = taken.read_text(encoding="utf-8").splitlines()
+        taken.unlink(missing_ok=True)
+    except OSError:
+        return
+    for ln in lines:
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        job = confined_state()["jobs"].get(str(o.get("id") or ""))
+        if not job or job.get("state") not in ("asking", "blocked", "failed", "interrupted"):
+            continue
+        if o.get("do") == "run":
+            confined_job(job["id"], state="queued", rights=job.get("rights") or "ask", next=0, told=None)
+            log("daemon", f"confined {job['id']}: the operator has it run")
+        elif o.get("do") == "drop" and job["state"] in ("asking", "blocked"):
+            confined_reply(job, f"Re: {job.get('subject', '')}",
+                           f"Your request {job['id']} was declined by the user of {HOST}: it was not done.")
+            confined_job(job["id"], state="dropped", ended=time.time(), note="declined by the operator")
+            log("daemon", f"confined {job['id']}: declined by the operator; its sender is told")
+
+
+def confined_tick(fresh: list, wait: bool = False) -> None:
+    """One round for the confined requests: the operator's orders, what a restart interrupted, the new ones, then one
+    thread per person that has a request to run. `wait`: until they end (one round, tests)."""
+    confined_orders()
+    st = confined_state()
+    if not _CONFINED["recovered"]:
+        _CONFINED["recovered"] = True
+        for jid, job in st["jobs"].items():
+            if job.get("state") == "running":  # the daemon stopped while it ran: its enclosure died with it
+                mid = confined_reply(job, f"Re: {job.get('subject', '')}",
+                                     f"Your request {jid} was being handled on {HOST} when its daemon restarted: it was "
+                                     f"interrupted. What it had done by then is not known: check before sending it again.")
+                confined_job(jid, state="interrupted", ended=time.time(), reply=mid, note="the daemon restarted while it ran")
+                log("error", f"confined {jid}: interrupted by a restart; its sender is told")
+    confined_scan(fresh)
+    now = time.time()
+    st = confined_update(lambda s: [s["jobs"].pop(k) for k in [k for k, j in s["jobs"].items()
+                                    if j.get("state") not in CONFINED_OPEN and now - float(j.get("ended") or j.get("at") or now) > CONFINED_KEEP_S]])
+    for jid, job in sorted(st["jobs"].items(), key=lambda kv: kv[1].get("at") or 0):
+        due = job.get("state") == "queued" or (job.get("state") == "blocked" and now >= float(job.get("next") or 0))
+        if job.get("state") == "blocked" and now - float(job.get("at") or now) > M.EXPIRE_S:
+            confined_reply(job, f"Re: {job.get('subject', '')}",
+                           f"Your request {jid} could not be handled on {HOST} within a day: it was dropped. Send it "
+                           f"again once its user says it works.")
+            confined_job(jid, state="failed", ended=now, note="its enclosure never started: " + str(job.get("note") or ""))
+            continue
+        t = _CONFINED["busy"].get(job.get("person"))
+        if not due or (t and t.is_alive()):
+            continue
+
+        def work(j=jid):
+            try:
+                confined_run(j)
+            except Exception as e:  # noqa: BLE001 - one request never stops the daemon
+                log("error", f"confined {j}: {type(e).__name__}: {e}")
+                confined_job(j, state="failed", ended=time.time(), note=f"{type(e).__name__}: {e}")
+        t = threading.Thread(target=work, daemon=True, name=f"confined-{job.get('person')}")
+        _CONFINED["busy"][job.get("person")] = t
+        t.start()
+    if wait:
+        for t in list(_CONFINED["busy"].values()):
+            t.join()
+
+
+def confined_list() -> list[dict]:
+    """The requests of confined people this daemon holds or handled lately, without their bodies."""
+    return [{k: v for k, v in j.items() if k != "payload"}
+            for j in sorted(confined_state()["jobs"].values(), key=lambda j: j.get("at") or 0)]
+
+
+def confined_check(pid: str, rec: dict, key: str | None, answer: bool = True) -> dict:
+    """What an enclosure would be for person `pid` on project `key`, and (with `answer`) whether its agent answers in
+    it. {ok, lines, answer}"""
+    C = M.confine_module()
+    pl = confined_plan(pid, rec, key, secrets=answer)  # only a check reads the login and runs the variables' command
+    lines = C.describe(pl) if C and pl.get("argv") else [f"PROBLEM: {x}" for x in pl["problems"]]
+    if not pl["ok"] or not answer:
+        return {"ok": pl["ok"], "lines": lines, "answer": None}
+    res = confined_turn(pl, "This is a check that you run. Answer with the single word READY.", f"check of {pid}'s enclosure", 3)
+    return {"ok": res["ok"], "lines": lines, "answer": res["text"].strip()[:300] or res["tail"][-600:]}
+
+
+def confined_shell(pid: str, rec: dict, key: str | None) -> int:
+    """A shell inside a person's enclosure, on this terminal: what it sees, and where its agent is logged in."""
+    C = M.confine_module()
+    ok, why = C.available() if C else (False, "this client has no mmbox_confine.py (update it)")
+    if not ok:
+        print(why, file=sys.stderr)
+        return 1
+    cli = find_cli("claude", "claude-code")
+    pl = C.plan(pid, rec["confine"], confined_folder(rec, key), ["/bin/bash", "--norc", "--noprofile"] + ([cli] if cli else []),
+                guards=[str(M.base_dir()), str(home())], interactive=True, secrets=True)
+    i = pl["argv"].index("/bin/bash")
+    pl["argv"] = pl["argv"][:i + 3]  # the agent's program is mounted, not run: the shell alone
+    for ln in C.describe({**pl, "problems": [x for x in pl["problems"] if "login" not in x]}):
+        print(ln)
+    print(f"\nA shell in {pid}'s enclosure (exit leaves it)." + (f" Its agent: `{cli}`; /login there gives it a login of its own." if cli else ""))
+    pl["env"]["PS1"] = f"[enclosure {pid}] \\w \\$ "
+    return subprocess.call(pl["argv"], env=pl["env"], cwd="/")
+
+
 _OUTBOX: dict = {"thread": None}
 
 
@@ -1153,7 +1594,10 @@ def daemon(once: bool = False) -> int:
             else:
                 inventory()
             st = jload("state.json", {})
-            for y, key, waiting in waiting_for_butler():
+            fresh: list = []
+            pending = waiting_for_butler(fresh)
+            confined_tick(fresh, wait=once)
+            for y, key, waiting in pending:
                 act_on(y, key, waiting, st)
             # claims of messages no longer waiting are dropped; those older than a day too
             st["claims"] = {k: v for k, v in (st.get("claims") or {}).items() if time.time() - v.get("at", 0) < 86400}
@@ -1516,7 +1960,7 @@ def status() -> dict:
             "box": {"id": b.id, "label": b.label} if b else None, "beat": st.get("beat"), "home": str(home()),
             "inventory": jload("inventory.json", {}), "started": st.get("started") or {}, "claims": st.get("claims") or {},
             "fails": st.get("fails") or {}, "config": config(), "folders": project_folders(),
-            "after_s": AFTER_S, "inventory_every_s": INVENTORY_EVERY_S}
+            "after_s": AFTER_S, "inventory_every_s": INVENTORY_EVERY_S, "confined": confined_list()}
 
 
 def install_service(start: bool = True) -> list[str]:
@@ -1684,6 +2128,11 @@ def main(module, argv: list[str]) -> int:
     sp.add_parser("about", help="what the daemon's window shows (JSON)")
     sp.add_parser("tray", help="the daemon's icon in the notification area (started by the daemon when no console runs)")
     sp.add_parser("window", help="the daemon's window: its state, version, start, stop, restart, update")
+    x = sp.add_parser("confined", help="the requests of confined people (person confine): list them, have one run "
+                                       "in its enclosure, decline one")
+    x.add_argument("what", nargs="?", choices=("list", "run", "drop"), default="list")
+    x.add_argument("id", nargs="?", help="the request (its message id)")
+    x.add_argument("--json", action="store_true")
     x = sp.add_parser("session-run", help=argparse.SUPPRESS)  # a hidden session's runner (started by the daemon)
     x.add_argument("name")
     x = sp.add_parser("session-input", help="type a line into a hidden session the daemon started")
@@ -1765,6 +2214,31 @@ def main(module, argv: list[str]) -> int:
         return 0 if ok else 1
     elif a.cmd == "uninstall":
         print("\n".join(uninstall_service()))
+    elif a.cmd == "confined":
+        jobs = confined_list()
+        if a.what == "list":
+            if a.json:
+                print(json.dumps(jobs, ensure_ascii=False, indent=1))
+            elif not jobs:
+                print("no request of a confined person, waiting or handled lately")
+            for j in jobs if not a.json else []:
+                print(f"- {j['id']} · {j.get('person')} · {j.get('project') or 'the computer'} · {j.get('state')}"
+                      + (f" ({j['note']})" if j.get("note") else "") + f" · {j.get('subject') or ''}")
+            return 0
+        job = next((j for j in jobs if j["id"] == a.id), None)
+        if not job:
+            print(f"no such request: {a.id} (`daemon confined list`)", file=sys.stderr)
+            return 1
+        ok = ("asking", "blocked", "failed", "interrupted") if a.what == "run" else ("asking", "blocked")
+        if job.get("state") not in ok:
+            print(f"{a.id} is {job.get('state')}: only a request that is {' or '.join(ok)} can be "
+                  + ("run" if a.what == "run" else "declined"), file=sys.stderr)
+            return 1
+        with open(home() / "confined.queue", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"do": a.what, "id": a.id}) + "\n")
+        print(("it runs in its enclosure" if a.what == "run" else "declined: its sender is told")
+              + (" at the daemon's next round" if control_state()["running"] else
+                 ", once this computer's daemon runs (`mmbox.py daemon up`)"))
     elif a.cmd == "session-run":
         return session_run(a.name)
     elif a.cmd == "session-input":

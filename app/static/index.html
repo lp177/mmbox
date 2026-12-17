@@ -382,6 +382,12 @@
           <div class="actions">
             <button id="person-add" class="btn filled ripple" type="button">Add a person</button>
           </div>
+          <div id="confined-block" hidden>
+            <h4 class="card-sub" id="confined-title">Requests handled in an enclosure</h4>
+            <p class="help">What a confined person asks is done by an agent of its own, in an enclosure that sees the project's folder and what you gave it: listed here for a day. With the handling Ask, each one waits for your word.</p>
+            <p id="confined-warn" class="notice" role="status" hidden></p>
+            <ul id="confined-list" class="people-list" aria-labelledby="confined-title"></ul>
+          </div>
         </section>
         <section class="card" aria-labelledby="set-butler">
           <h3 id="set-butler">Butler and new sessions</h3>
@@ -692,7 +698,7 @@
         <label><input type="radio" name="pn-rights" value="ask"> <span>Ask</span></label>
         <label><input type="radio" name="pn-rights" value="archive"> <span>Ignore</span></label>
       </fieldset>
-      <p class="help" id="pn-rights-help">Only within what this person reaches, below. Execute: a session does what is asked, as if you had asked it. Ask: the session asks you first. Ignore: kept, never acted upon.</p>
+      <p class="help" id="pn-rights-help">Only within what this person reaches, below. Execute: what is asked is done, as if you had asked it. Ask: you are asked first. Ignore: kept, never acted upon.</p>
 
       <h3 class="card-sub" id="pn-scope-title">What it reaches on this computer</h3>
       <fieldset class="person-set" id="pn-projects" aria-describedby="pn-scope-help">
@@ -710,11 +716,55 @@
       <label class="switch-row"><input type="checkbox" role="switch" id="pn-all" class="switch" aria-describedby="pn-all-help"> <span>No limit: everything on this computer</span></label>
       <p class="help" id="pn-all-help">Every project and session, now and later, personal ones included. For your own second identity, not for a colleague.</p>
 
-      <h3 class="card-sub">What a session is told with each of its requests</h3>
+      <h3 class="card-sub" id="pn-confine-title">Who does what it asks</h3>
+      <label class="switch-row"><input type="checkbox" role="switch" id="pn-confine" class="switch" aria-describedby="pn-confine-help"> <span>An agent in an enclosure, never one of your sessions</span></label>
+      <p class="help" id="pn-confine-help">Off: the sessions of the projects it reaches do what it asks, with all they have: your keys, your memory, your files. On: an agent of its own does it inside an enclosure (bubblewrap) that sees the project's folder and what you give it below, nothing else of this computer. This person then writes to this computer's box, and its daemon answers.</p>
+      <p class="notice" id="pn-confine-warn" role="status" hidden></p>
+      <div id="pn-confine-body" class="pn-confine" hidden>
+        <h4 class="card-sub">Servers and services it can act on</h4>
+        <div class="field"><textarea id="pn-c-keys" class="short" placeholder=" " rows="2" spellcheck="false" aria-describedby="pn-c-keys-help"></textarea><label for="pn-c-keys">SSH keys (private key files, one per line)</label></div>
+        <p class="help" id="pn-c-keys-help">Each comes with its .pub and its certificate (-cert.pub) beside it. With no key and no agent, it opens no SSH session as you.</p>
+        <label class="switch-row"><input type="checkbox" role="switch" id="pn-c-agent" class="switch" aria-describedby="pn-c-agent-help"> <span>Your SSH agent</span></label>
+        <p class="help" id="pn-c-agent-help">It signs with every key the agent holds, and can copy none of them.</p>
+        <label class="switch-row"><input type="checkbox" role="switch" id="pn-c-sshconfig" class="switch"> <span>Your SSH settings (hosts, users, jumps), with the keys or the agent</span></label>
+        <div class="field"><input id="pn-c-envcmd" placeholder=" " autocomplete="off" spellcheck="false" maxlength="1000" aria-describedby="pn-c-env-help"><label for="pn-c-envcmd">Command that prints its secrets (NAME=value lines)</label></div>
+        <div class="field"><input id="pn-c-env" placeholder=" " autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="pn-c-env-help"><label for="pn-c-env">Variables of the daemon's environment (names, spaces between)</label></div>
+        <p class="help" id="pn-c-env-help">The command runs outside the enclosure each time one starts, for example an export of your secrets manager limited to one project and one environment: only what it prints goes in. Values are never stored nor shown.</p>
+
+        <h4 class="card-sub" id="pn-c-memory-title">What it knows of your way of working</h4>
+        <fieldset class="segmented" aria-labelledby="pn-c-memory-title" aria-describedby="pn-c-memory-help">
+          <label><input type="radio" name="pn-c-memory" value="no"> <span>No memory</span></label>
+          <label><input type="radio" name="pn-c-memory" value="ro"> <span>Reads it</span></label>
+          <label><input type="radio" name="pn-c-memory" value="rw"> <span>Reads and writes it</span></label>
+        </fieldset>
+        <p class="help" id="pn-c-memory-help">Your agents' memory of the project it works on (Claude Code's), never another project's. What it writes there is read by your own sessions afterwards.</p>
+        <label class="switch-row"><input type="checkbox" role="switch" id="pn-c-instructions" class="switch"> <span>Your instructions to agents (CLAUDE.md)</span></label>
+        <label class="switch-row"><input type="checkbox" role="switch" id="pn-c-skills" class="switch"> <span>Your skills</span></label>
+        <label class="switch-row"><input type="checkbox" role="switch" id="pn-c-git" class="switch"> <span>Your git identity and settings</span></label>
+
+        <h4 class="card-sub">Other files</h4>
+        <div class="field"><textarea id="pn-c-ro" class="short" placeholder=" " rows="2" spellcheck="false" aria-describedby="pn-c-paths-help"></textarea><label for="pn-c-ro">It may read (files or folders, one per line)</label></div>
+        <div class="field"><textarea id="pn-c-rw" class="short" placeholder=" " rows="2" spellcheck="false" aria-describedby="pn-c-paths-help"></textarea><label for="pn-c-rw">It may change (files or folders, one per line)</label></div>
+        <p class="help" id="pn-c-paths-help">Beyond the project's folder, which it may change (git's hooks and settings and the project's agent settings apart: they would run outside the enclosure). Never your home folder, the mailbox's own files, nor your agent's login.</p>
+
+        <h4 class="card-sub" id="pn-c-login-title">Its agent (Claude Code)</h4>
+        <fieldset class="segmented" aria-labelledby="pn-c-login-title" aria-describedby="pn-c-login-help">
+          <label><input type="radio" name="pn-c-login" value="computer"> <span>This computer's login</span></label>
+          <label><input type="radio" name="pn-c-login" value="own"> <span>A login of its own</span></label>
+        </fieldset>
+        <p class="help" id="pn-c-login-help"></p>
+        <div class="row">
+          <div class="field"><input id="pn-c-model" placeholder=" " autocomplete="off" spellcheck="false" maxlength="80"><label for="pn-c-model">Model (empty: the agent's default)</label></div>
+          <div class="field"><input id="pn-c-minutes" type="number" min="1" max="720" step="1" placeholder=" " inputmode="numeric" aria-describedby="pn-c-minutes-help"><label for="pn-c-minutes">Cut after (minutes)</label></div>
+        </div>
+        <p class="help" id="pn-c-minutes-help">A request still running after that long is stopped, and its sender told.</p>
+      </div>
+
+      <h3 class="card-sub">What the agent that handles a request is told with it</h3>
       <div class="field"><textarea id="pn-hosts" class="short" placeholder=" " rows="2" spellcheck="false" aria-describedby="pn-hosts-help"></textarea><label for="pn-hosts">Servers it may have sessions work on (one per line)</label></div>
-      <p class="help" id="pn-hosts-help">Full host names. Shown to the session with each request, and to this person's computers; for any other server your own rules for a new host apply.</p>
+      <p class="help" id="pn-hosts-help">Full host names. Shown to the agent with each request, and to this person's computers; for any other server your own rules for a new host apply.</p>
       <div class="field"><textarea id="pn-mandate" class="short" placeholder=" " rows="3" maxlength="800" aria-describedby="pn-mandate-help"></textarea><label for="pn-mandate">Your standing instruction about this person</label></div>
-      <p class="help" id="pn-mandate-help">In your words, read by the session before it acts: what this person may ask for, what needs your word first. 800 characters at most.</p>
+      <p class="help" id="pn-mandate-help">In your words, read by the agent before it acts: what this person may ask for, what needs your word first. 800 characters at most.</p>
 
       <p id="pn-error" class="error" role="alert"></p>
       <div class="actions person-actions">

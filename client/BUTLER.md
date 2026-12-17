@@ -218,6 +218,12 @@ box for a session the operator starts.
   of that project is resumed or started as for any message. The butler's own agent never takes it (it works on the
   whole computer), unless the user opened the computer itself to that person (`person scope <id> --computer on`): it
   stays in the project's box and the operator is told.
+- **A confined person's request** (`person confine <id> --on`, PROTOCOL.md "Confined people"): no session is started
+  for it. The daemon takes it at once from the machine box or the project's box, runs an agent on it inside that
+  person's enclosure (the project's folder and what the user chose, nothing else of the computer), and sends its answer
+  from that box. Rights `ask`: it waits for the operator's word (`daemon confined run|drop <id>`, or the console's
+  Settings). State in `confined.json` (requests of the last 7 days, the conversation of each person and project);
+  every event of a run is in `butler.log`.
 - **Its agent**: Claude Code in print mode (`claude -p --output-format stream-json`), in its folder, no-prompt mode,
   the computer's context (boxes, folders, inventory) in each turn; the chat resumes one conversation. Every event of
   every turn is in `butler.log`. Other agents for the butler's own thinking: later.

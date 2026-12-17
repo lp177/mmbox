@@ -2361,7 +2361,7 @@ $("#d-all").addEventListener("change", async (e) => {
 });
 // ---------------------------------------------------------------- people: whose computers, and what each person reaches here
 // The card lists them; one is edited in a dialog, which a refresh never redraws (what is being typed stays).
-const PN = { id: null, had: [], projects: new Map(), known: {} };  // projects: key -> the folder it is pinned to, or null
+const PN = { id: null, had: [], projects: new Map(), known: {}, drawn: null, confine: false };  // projects: key -> the folder it is pinned to, or null
 const machineLine = (m) => `${m.alias || m.id}`;
 const machineHint = (m) => [m.user ? "user " + m.user : "", m.host ? "host " + m.host : "", m.fingerprint ? "fingerprint " + m.fingerprint : ""].filter(Boolean).join(" · ");
 function renderPeople() {
@@ -2371,22 +2371,91 @@ function renderPeople() {
   if (!p.supported || !S.snap?.local?.machine) {
     none.hidden = false;
     none.textContent = p.supported ? "This computer has no machine box yet: start a session first." : "The mmbox client of this computer predates people and scopes: update it.";
-    list.replaceChildren(); free.textContent = ""; $("#person-add").disabled = true;
+    list.replaceChildren(); free.textContent = ""; $("#person-add").disabled = true; PN.drawn = null;
+    if ($("#confined-block")) $("#confined-block").hidden = true;
     return;
   }
   none.hidden = true; $("#person-add").disabled = false;
-  list.replaceChildren(...(p.persons || []).map((x) => h("li", { class: "person-row" },
-    h("div", { class: "grow" },
-      h("div", { class: "who" }, h("span", { class: "uname" }, x.name || x.id), x.name && x.name !== x.id ? h("span", { class: "dim" }, x.id) : null,
-        h("span", { class: "chip rights-chip " + x.rights, title: "How its requests are handled, within what it reaches" }, RIGHTS_SHORT[x.rights] || "?")),
-      h("p", { class: x.scope?.all ? "wide" : null }, "Reaches: " + x.reaches),
-      h("p", {}, x.machines.length ? "Computers: " + x.machines.map((m) => nm(m.alias || m.id) + (m.paired ? "" : " (no longer paired)")).join(", ")
-        : `No computer yet: pair one for this person (mmbox.py pair invite --person ${x.id}), or attach one with Edit.`)),
-    h("button", { class: "btn small ripple", type: "button", "aria-label": `Edit ${plain(x.name || x.id)}`, onclick: () => openPerson(x.id) }, "Edit"))));
+  const sig = JSON.stringify([p.persons, p.confine]);  // drawn again only when it changed: focus and what is unfolded stay
+  if (sig !== PN.drawn) {
+    PN.drawn = sig;
+    list.replaceChildren(...(p.persons || []).map((x) => h("li", { class: "person-row" },
+      h("div", { class: "grow" },
+        h("div", { class: "who" }, h("span", { class: "uname" }, x.name || x.id), x.name && x.name !== x.id ? h("span", { class: "dim" }, x.id) : null,
+          h("span", { class: "chip rights-chip " + x.rights, title: "How its requests are handled, within what it reaches" }, RIGHTS_SHORT[x.rights] || "?"),
+          x.confine?.on ? h("span", { class: "chip rights-chip enclosure", title: "What it asks is done by an agent of its own in an enclosure, never by one of your sessions" }, "enclosure") : null),
+        h("p", { class: x.scope?.all ? "wide" : null }, "Reaches: " + x.reaches),
+        x.confine?.on && x.handled ? h("p", {}, "Handled " + x.handled) : null,
+        h("p", {}, x.machines.length ? "Computers: " + x.machines.map((m) => nm(m.alias || m.id) + (m.paired ? "" : " (no longer paired)")).join(", ")
+          : `No computer yet: pair one for this person (mmbox.py pair invite --person ${x.id}), or attach one with Edit.`)),
+      h("div", { class: "person-btns" },
+        h("button", { class: "btn small ripple", type: "button", "aria-label": `Edit ${plain(x.name || x.id)}`, onclick: () => openPerson(x.id) }, "Edit"),
+        x.confine?.on ? h("button", { class: "btn small text ripple", type: "button", title: "The files, keys and variables its enclosure would hold now; nothing is run, no secret is read",
+          "aria-label": `What the enclosure of ${plain(x.name || x.id)} sees`, onclick: (e) => personEnclosure(e.currentTarget, x, false) }, "What it sees") : null,
+        x.confine?.on ? h("button", { class: "btn small text ripple", type: "button", title: "Starts an enclosure and has its agent answer one word: one short turn of the agent",
+          "aria-label": `Check the enclosure of ${plain(x.name || x.id)}`, onclick: (e) => personEnclosure(e.currentTarget, x, true) }, "Check") : null))));
+    renderConfined(p);
+  }
   const loose = (p.machines || []).filter((m) => !m.person && m.user && m.user !== p.user);
   free.classList.toggle("wide", loose.length > 0);
   setRich(free, loose.length ? `Attached to nobody: ${loose.map((m) => `${nm(m.alias || m.id)} (user ${m.user})`).join(", ")}. ${loose.length > 1 ? "These computers of another user reach" : "This computer of another user reaches"} every project of this computer: add its person to choose what it reaches.`
     : (p.persons || []).length ? "" : "Nobody yet: each paired computer has its own handling and reaches every project of this computer.");
+}
+// the requests of confined people: the ones that wait (for the operator's word, for an enclosure that starts) and the last day's
+const CONFINED_TXT = { queued: "starts", asking: "waits for your word", running: "running", blocked: "cannot start", done: "answered",
+  failed: "failed", interrupted: "interrupted", dropped: "not done" };
+const CONFINED_CHIP = { queued: "info", asking: "request", running: "running", blocked: "queued", done: "ok", failed: "queued", interrupted: "queued", dropped: "" };
+async function personEnclosure(btn, x, check) {
+  busy(btn, true);
+  const r = await action({ action: check ? "person_check" : "person_sees", id: x.id });
+  busy(btn, false);
+  showOutput(check ? `Check of the enclosure of ${nm(x.name || x.id)}` : `What the enclosure of ${nm(x.name || x.id)} sees`, r);
+}
+async function confinedWord(btn, j, run) {
+  const who = (S.snap?.people?.persons || []).find((y) => y.id === j.person), name = nm(who?.name || j.person);
+  if (!run && !await confirmAsk(`Decline this request of ${name}?`, `“${j.subject || j.id}” is not done, and its sender is told that you declined it.`, "Decline")) return;
+  busy(btn, true);
+  const r = await action({ action: run ? "confined_run" : "confined_drop", id: j.id });
+  busy(btn, false);
+  if (!r.ok) { toast((r.err || r.out || "failed").trim().split("\n").at(-1), true); return; }
+  toast((r.out || "").trim() || (run ? "It runs in its enclosure" : "Declined"));
+  poll(true);
+}
+function renderConfined(p) {
+  const c = p.confine, block = $("#confined-block");
+  if (!block) return;
+  const inside = (p.persons || []).filter((x) => x.confine?.on), jobs = c?.jobs || [];
+  block.hidden = !c || (!inside.length && !jobs.length);
+  if (block.hidden) return;
+  const warn = $("#confined-warn"), names = inside.map((x) => nm(x.name || x.id)).join(", ");
+  warn.hidden = !inside.length || (c.available && c.daemon);
+  if (!warn.hidden) {
+    setRich(warn, !c.available ? `No enclosure can be made on this computer: ${c.why}. What ${names} ${inside.length > 1 ? "ask" : "asks"} waits unanswered.`
+      : `This computer's daemon does not run: what ${names} ${inside.length > 1 ? "ask" : "asks"} waits until it does. `);
+    if (c.available) warn.append(h("button", { class: "btn small ripple", type: "button", onclick: async (e) => {
+      busy(e.currentTarget, true);
+      const r = await action({ action: "daemon_up" });
+      toast(r.ok ? (r.out || "The daemon starts") : (r.err || "failed"), !r.ok);
+      poll(true);
+    } }, "Start the daemon"));
+  }
+  const nameOf = (k) => (p.persons || []).find((y) => y.id === k)?.name || k, now = Date.now() / 1000;
+  $("#confined-list").replaceChildren(...(jobs.length ? jobs.map((j) => h("li", { class: "person-row confined-row" },
+    h("div", { class: "grow" },
+      h("div", { class: "who" }, h("span", { class: "uname" }, nameOf(j.person)),
+        h("span", { class: "dim" }, (j.project ? "project " + j.project : "this computer") + " · " + ago(now - (j.at || now))),
+        h("span", { class: "chip " + (CONFINED_CHIP[j.state] || "") }, CONFINED_TXT[j.state] || j.state || "?")),
+      h("p", { class: "subject" }, j.subject || "(no subject)"),
+      j.note ? h("p", { class: j.open || j.state === "done" ? null : "wide" }, j.note) : null,
+      j.body ? h("details", { class: "confined-body" }, h("summary", {}, "What is asked"), h("pre", { class: "output" }, j.body)) : null),
+    h("div", { class: "person-btns" },
+      ["asking", "blocked", "failed", "interrupted"].includes(j.state) ? h("button", { class: "btn small " + (j.state === "asking" ? "filled " : "") + "ripple", type: "button",
+        "aria-label": `${j.state === "asking" ? "Run" : "Run again"}: ${plain(j.subject || j.id)}`,
+        title: j.state === "asking" ? "Have it done in its enclosure" : j.state === "blocked" ? "Try now" : "Have it done once more in its enclosure",
+        onclick: (e) => confinedWord(e.currentTarget, j, true) }, j.state === "asking" ? "Run" : j.state === "blocked" ? "Try now" : "Run again") : null,
+      ["asking", "blocked"].includes(j.state) ? h("button", { class: "btn small text danger ripple", type: "button", "aria-label": `Decline: ${plain(j.subject || j.id)}`,
+        onclick: (e) => confinedWord(e.currentTarget, j, false) }, "Decline") : null)))
+    : [h("li", { class: "pn-empty" }, "No request yet.")]));
 }
 function drawPersonProjects() {
   const keys = [...new Set([...Object.keys(PN.known), ...PN.projects.keys()])].sort();
@@ -2430,6 +2499,24 @@ function openPerson(id) {
   $("#pn-computer").checked = !!x?.scope?.computer; $("#pn-all").checked = !!x?.scope?.all;
   $("#pn-hosts").value = (x?.hosts || []).join("\n");
   $("#pn-mandate").value = x?.mandate || "";
+  const pc = p.confine, c = { ...CONFINE_DEFAULT, ...(x?.confine || {}) };
+  PN.confine = !!pc?.supported;  // an older client knows no enclosure: the record is saved without that part
+  $("#pn-confine").checked = !!c.on; $("#pn-confine").disabled = !pc?.available && !c.on;
+  const cw = $("#pn-confine-warn");
+  cw.hidden = !!pc?.available;
+  cw.textContent = pc?.available ? "" : "No enclosure can be made on this computer: " + (pc?.why || "its mmbox client predates them: update it") + ".";
+  $("#pn-c-keys").value = (c.ssh_keys || []).join("\n");
+  $("#pn-c-agent").checked = !!c.ssh_agent; $("#pn-c-sshconfig").checked = !!c.ssh_config;
+  $("#pn-c-envcmd").value = c.env_cmd || ""; $("#pn-c-env").value = (c.env || []).join(" ");
+  for (const r of $$('input[name="pn-c-memory"]')) r.checked = r.value === c.memory;
+  $("#pn-c-instructions").checked = !!c.instructions; $("#pn-c-skills").checked = !!c.skills; $("#pn-c-git").checked = !!c.git;
+  $("#pn-c-ro").value = (c.ro || []).join("\n"); $("#pn-c-rw").value = (c.rw || []).join("\n");
+  for (const r of $$('input[name="pn-c-login"]')) r.checked = r.value === c.login;
+  $("#pn-c-model").value = c.model || "";
+  $("#pn-c-minutes").value = c.minutes || pc?.minutes?.[0] || 60; $("#pn-c-minutes").max = pc?.minutes?.[1] || 720;
+  $("#pn-c-login-help").textContent = "This computer's login: the short-lived access of your own Claude Code, read each time an enclosure starts, never what renews it "
+    + "(keep one of your sessions logged in). Its own: made once inside, in a terminal (mmbox.py person confine " + (x?.id || "<id>") + " --shell, then claude and /login), or a key among its secrets above.";
+  personConfineState();
   $("#pn-error").textContent = "";
   $("#pn-remove").hidden = !x;
   personAllState();
@@ -2439,6 +2526,15 @@ function openPerson(id) {
   (x ? $("#pn-name") : $("#pn-id")).focus();
 }
 const personLines = (el) => el.value.split("\n").map((v) => v.trim()).filter(Boolean);
+const CONFINE_DEFAULT = { on: false, ssh_keys: [], ssh_agent: false, ssh_config: true, env: [], env_cmd: "", memory: "ro", instructions: true, skills: true,
+  git: true, ro: [], rw: [], login: "computer", model: null, minutes: 60 };
+function personConfineState() {
+  const on = $("#pn-confine").checked;
+  $("#pn-confine-body").hidden = !on;
+  $("#pn-c-sshconfig").disabled = !personLines($("#pn-c-keys")).length && !$("#pn-c-agent").checked;
+}
+for (const id of ["#pn-confine", "#pn-c-agent"]) $(id).addEventListener("change", personConfineState);
+$("#pn-c-keys").addEventListener("input", personConfineState);
 const OPENS = "With no person, a computer has its own handling again and reaches every project of this computer, whose sessions are all introduced to it. To cut a computer off instead, revoke it (mmbox.py peer revoke).";
 $("#pn-all").addEventListener("change", personAllState);
 $("#pn-project-add").addEventListener("click", () => {
@@ -2458,17 +2554,28 @@ $("#person-form").addEventListener("submit", async (e) => {
   const record = { name: $("#pn-name").value.trim() || id, rights: $('input[name="pn-rights"]:checked')?.value || "ask", machines,
     scope: { all: $("#pn-all").checked, computer: $("#pn-computer").checked, projects: Object.fromEntries(PN.projects), folders: personLines($("#pn-folders")) },
     hosts: personLines($("#pn-hosts")), mandate: $("#pn-mandate").value.trim() };
+  if (PN.confine) {
+    record.confine = { on: $("#pn-confine").checked, ssh_keys: personLines($("#pn-c-keys")), ssh_agent: $("#pn-c-agent").checked, ssh_config: $("#pn-c-sshconfig").checked,
+      env_cmd: $("#pn-c-envcmd").value.trim(), env: $("#pn-c-env").value.split(/[\s,]+/).filter(Boolean),
+      memory: $('input[name="pn-c-memory"]:checked')?.value || "ro", instructions: $("#pn-c-instructions").checked, skills: $("#pn-c-skills").checked,
+      git: $("#pn-c-git").checked, ro: personLines($("#pn-c-ro")), rw: personLines($("#pn-c-rw")),
+      login: $('input[name="pn-c-login"]:checked')?.value || "computer", model: $("#pn-c-model").value.trim() || null, minutes: +$("#pn-c-minutes").value || 60 };
+    const bad = record.confine.env.find((n) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
+    if (bad) { err.textContent = `${bad}: a variable is given by its name alone (letters, digits, underscores); a value comes from the command.`; $("#pn-c-env").focus(); return; }
+  }
   const left = PN.had.filter((m) => !machines.includes(m)), names = (S.snap?.people?.machines || []);
   const label = (m) => nm(names.find((y) => y.id === m)?.alias || m);
   if (left.length && !await confirmAsk(`Take ${left.map(label).join(", ")} away from ${nm(record.name)}?`, "The pairing stays. " + OPENS, "Detach")) return;
   if (record.scope.all && !(S.snap?.people?.persons || []).find((y) => y.id === id)?.scope?.all
       && !await confirmAsk(`Let ${nm(record.name)} reach everything on this computer?`, "Every project and session of this computer, personal ones included, now and later, with the handling chosen. Its requests are no longer limited to chosen projects.", "No limit")) return;
+  err.textContent = "";
   busy(btn, true);
   const r = await action({ action: "person_set", id, record, new: !PN.id, open: left.length > 0 });
   busy(btn, false);
   if (!r.ok) { err.textContent = (r.err || r.out || "failed").trim().split("\n").at(-1); return; }
   $("#person-dialog").close("save");
   toast(`${record.name}: saved` + (machines.length ? ", its computers are told what this computer takes from them" : ""));
+  PN.drawn = null;
   poll(true);
 });
 $("#pn-remove").addEventListener("click", async () => {
