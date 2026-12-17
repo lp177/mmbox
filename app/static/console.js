@@ -856,7 +856,7 @@ function openViewer(m, i, url, opener) {
 const CH = { box: null, data: null, version: -1, senders: null, loading: false };
 const fmtDays = (s) => { const d = s / 86400; return d >= 1 ? `${+d.toFixed(d < 10 ? 1 : 0)} d` : `${Math.round(s / 3600)} h`; };
 // a message or a box's conversation opened from another tab (Boxes, Activity, Butler…): the back arrow returns there
-const TAB_NAME = { boxes: "Boxes", servers: "Servers", activity: "Activity", butler: "Butler", settings: "Settings" };
+const TAB_NAME = { tickets: "Tickets", boxes: "Boxes", servers: "Servers", activity: "Activity", butler: "Butler", settings: "Settings" };
 const currentTab = () => ($$(".tab").find((t) => t.getAttribute("aria-selected") === "true")?.id || "tab-messages").slice(4);
 const NAV = { tab: null, box: null };  // the box conversation gotoBox opened from another tab, and that tab
 async function renderChat(force = false) {
@@ -2921,7 +2921,7 @@ async function poll(force = false, background = false) {
       watchAlerts(snap.version === S.firstVersion);
       renderHeld(); heldSignals(); S.heldN = S.msgs.filter(isHeld).length;
       if (S.wantHeld) { S.wantHeld = false; showHeld(); }
-      renderSent(); renderTree(); renderList(); renderBoxes(); renderServers(); renderActivity(); renderSettings(); renderQuestionSettings();
+      renderSent(); renderTree(); renderList(); renderBoxes(); renderServers(); renderActivity(); renderSettings(); renderQuestionSettings(); renderTickets();
       if (typeof ttsOnSnap === "function") ttsOnSnap(snap);
       const first = Q.known === null;
       const ids = pendingQ().map((q) => q.id);
@@ -3607,6 +3607,366 @@ $("#w-titlebar").addEventListener("change", async (e) => {
   toast(r.titlebar ? "The app's own title bar" : "The system's title bar");
 });
 if (APP && token) api("/api/window").then((r) => setWindowFrame(r.window)).catch(() => {});
+
+// ---------------------------------------------------------------- tickets: what was asked and is not resolved yet
+// A task or a request is a ticket (client/mmbox_tickets.py): open until an agent or the user resolves it, with
+// sub-tickets when the work has parts. The tab shows the trees by project; every change goes through the client
+// (`ticket … --by-user`), which tells the other computer of a shared ticket and the session that handles it.
+const TKKEY = "mmbox-console-tickets";
+const TK = Object.assign({ show: "open", filter: "", sel: null, folded: [] }, JSON.parse(localStorage.getItem(TKKEY) || "{}"),
+  { rows: [], byId: new Map(), drawn: "", loaded: null, busy: false, want: null });
+const tkStore = () => localStorage.setItem(TKKEY, JSON.stringify({ show: TK.show, filter: TK.filter, sel: TK.sel, folded: TK.folded }));
+const TK_ICON = {
+  open: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16Z",
+  done: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm-2 15-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9Z",
+};
+const tkSince = (iso) => { const t = Date.parse(iso || ""); return t ? ago(Math.max(0, (Date.now() - t) / 1000)) : "?"; };
+const tkErr = (r) => plain(String(r?.err || r?.out || "refused").trim().split("\n").at(-1).replace(/^mmbox: /, ""));
+const tkParent = (t) => (t && t.parent && TK.byId.get(t.parent)) || null;
+function tkKidsOf() {
+  const m = new Map();
+  for (const t of TK.rows) { const p = tkParent(t)?.id ?? null; if (!m.has(p)) m.set(p, []); m.get(p).push(t); }
+  return m;
+}
+const tkDirty = () => !!TK.loaded && !$("#tk-form").hidden && ($("#tk-title").value !== TK.loaded.title || $("#tk-note").value !== TK.loaded.note);
+function tkConfirm(title, text, ok, danger) {
+  const b = $("#confirm-ok");
+  b.classList.toggle("danger", !!danger);
+  $("#confirm").addEventListener("close", () => b.classList.add("danger"), { once: true });
+  return confirmAsk(title, text, ok);
+}
+// who a ticket is with, in a few words
+function tkWho(t) {
+  if (t.peer) return t.dir === "out" ? `asked of ${nm(t.peer_name || t.peer)}` + (t.asker ? ` by ${nm(t.asker)}` : "") : `asked by ${nm(t.peer_name || t.peer)}`;
+  if (t.origin === "peer") return "written on the other computer";
+  if (t.asker && t.owner && t.asker !== t.owner) return `asked by ${nm(t.asker)} of ${nm(t.owner)}`;
+  return t.owner || t.asker ? `of ${nm(t.owner || t.asker)}` : "yours (made here)";
+}
+function tkHandler(t) {
+  if (t.enclosure) return `the enclosure of ${nm(t.enclosure)}`;
+  if (t.dir === "out" || t.origin === "peer") return t.shared_with ? `${nm(t.shared_with)} (the other computer)` : "the other computer";
+  for (let x = t; x; x = tkParent(x)) if (x.owner && x.origin !== "peer") return nm(x.owner) + (x.owner_open ? "" : " · its box is closed: the next session of the project is told at its start");
+  return "nobody yet: a session of the project is told at its start";
+}
+const tkUnhandled = (t) => t.state === "open" && t.dir !== "out" && t.origin !== "peer" && !t.enclosure && (t.depth === 0 || t.peer) && !(t.owner && t.owner_open);
+function tkChips(t) {
+  const top = t.depth === 0 || t.peer;
+  return [
+    top && t.dir === "in" ? h("span", { class: "chip tk-in", title: `Asked by ${plain(t.peer_name || "another computer")}: this computer owes it` }, "owed") : null,
+    top && t.dir === "out" ? h("span", { class: "chip tk-out", title: `Asked of ${plain(t.peer_name || "another computer")}` }, "asked") : null,
+    tkUnhandled(t) ? h("span", { class: "chip tk-warn", title: "No open session handles it: the next session of its project is told at its start" }, "no session") : null,
+    t.private ? h("span", { class: "chip", title: "Kept on this computer: never told to the other computer of the ticket above it" }, "private") : null,
+    t.sub ? h("span", { class: "badge muted", title: `${t.sub - t.sub_open} of its ${t.sub} sub-tickets resolved` }, `${t.sub - t.sub_open}/${t.sub}`) : null];
+}
+function renderTickets() {
+  const k = S.snap?.tickets;
+  $("#tab-tickets").hidden = !k?.supported;
+  if (!k?.supported) return;
+  const sig = JSON.stringify(k.rows);
+  if (sig === TK.drawn) return;
+  TK.drawn = sig; TK.rows = k.rows; TK.byId = new Map(k.rows.map((t) => [t.id, t]));
+  if (TK.want) {  // the ticket just added here: selected as soon as it is listed
+    const t = TK.rows.find((x) => x.short === TK.want);
+    if (t) { TK.sel = t.id; TK.loaded = null; TK.want = null; tkStore(); }
+  }
+  const open = TK.rows.filter((t) => t.state === "open" && t.depth === 0).length;
+  const c = $("#tk-count");
+  c.hidden = !open; c.textContent = String(open); c.title = `${open} open ticket${open > 1 ? "s" : ""}`;
+  $("#tk-note").maxLength = k.limits?.note || 4000;
+  tkDrawTree(); tkDrawDetail(false);
+}
+function tkDrawTree() {
+  const tree = $("#tk-tree"), q = TK.filter.trim().toLowerCase(), kidsOf = tkKidsOf();
+  const openRoots = new Set(TK.rows.filter((t) => t.state === "open").map((t) => t.root));
+  const hit = new Set();  // with a text filter: what matches, what is above it, what is under it
+  const down = (t) => { hit.add(t.id); (kidsOf.get(t.id) || []).forEach(down); };
+  if (q) for (const t of TK.rows) {
+    if (![t.title, t.short, t.id, t.peer_name, t.owner, t.asker, t.project, t.note, t.enclosure].some((v) => String(v || "").toLowerCase().includes(q))) continue;
+    for (let x = t; x; x = tkParent(x)) hit.add(x.id);
+    down(t);
+  }
+  const shown = (t) => (TK.show === "all" || openRoots.has(t.root)) && (!q || hit.has(t.id));
+  const item = (t, level) => {
+    const kids = (kidsOf.get(t.id) || []).filter(shown), done = t.state === "resolved";
+    const li = h("li", { role: "treeitem", "aria-level": level, "aria-selected": String(TK.sel === t.id), tabindex: "-1", dataset: { tid: t.id },
+      "aria-expanded": kids.length ? String(q ? true : !TK.folded.includes(t.id)) : null,
+      "aria-label": `${plain(t.title)}, ${done ? "resolved" : "open"}` + (t.sub ? `, ${t.sub - t.sub_open} of ${t.sub} sub-tickets resolved` : "") },
+      h("div", { class: "node ripple tk-node" + (done ? " done" : "") },
+        h("span", { class: "twist" }, kids.length ? svg(ICON.chevron) : null),
+        h("button", { class: "tk-check ripple" + (done ? " done" : ""), type: "button", tabindex: "-1", "aria-label": (done ? "Reopen " : "Resolve ") + plain(t.title),
+          title: done ? `Resolved ${tkSince(t.resolved_at)} by ${plain(t.resolved_by || "?")}: click to reopen` : "Open: click to resolve" }, svg(done ? TK_ICON.done : TK_ICON.open)),
+        h("span", { class: "name", title: plain(t.title) }, h("span", { class: "tk-t" }, t.title), h("span", { class: "sub" }, t.short)),
+        tkChips(t)));
+    if (kids.length) li.append(h("ul", { role: "group" }, kids.map((c) => item(c, level + 1))));
+    return li;
+  };
+  const groups = new Map();
+  for (const t of kidsOf.get(null) || []) if (shown(t)) { const key = t.project || ""; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(t); }
+  const names = [...groups.keys()].sort((a, b) => (a === "") - (b === "") || a.localeCompare(b));
+  const had = document.activeElement?.closest?.('#tk-tree [role="treeitem"]');
+  const hadKey = had ? had.dataset.tid || had.dataset.gid : null;
+  tree.replaceChildren(...names.map((key) => {
+    const gid = "p:" + key, roots = groups.get(key), n = roots.filter((t) => t.state === "open").length;
+    return h("li", { role: "treeitem", "aria-level": 1, "aria-expanded": String(q ? true : !TK.folded.includes(gid)), "aria-selected": "false", tabindex: "-1", dataset: { gid } },
+      h("div", { class: "node ripple tk-node group" }, h("span", { class: "twist" }, svg(ICON.chevron)), svg(ICON.folder),
+        h("span", { class: "name" }, key ? nm(key) : "No project"),
+        n ? h("span", { class: "badge muted", title: `${n} open ticket${n > 1 ? "s" : ""}` }, String(n)) : null),
+      h("ul", { role: "group" }, roots.map((t) => item(t, 2))));
+  }));
+  const all = TK.rows.filter((t) => t.state === "open").length, trees = openRoots.size, days = S.snap?.tickets?.keep_days;
+  $("#tk-summary").textContent = !names.length ? (q ? "No ticket matches." : TK.show === "open" ? (TK.rows.length ? "No open ticket. “All” shows the resolved ones." : "No ticket yet.") : "No ticket yet.")
+    : `${all} open in ${trees} tree${trees > 1 ? "s" : ""}` + (TK.show === "all" && days ? ` · a tree wholly resolved is forgotten after ${days} days` : "");
+  const items = $$('[role="treeitem"]', tree);
+  const cur = (hadKey && items.find((i) => (i.dataset.tid || i.dataset.gid) === hadKey)) || items.find((i) => i.getAttribute("aria-selected") === "true") || items[0];
+  if (cur) { cur.tabIndex = 0; if (hadKey && (cur.dataset.tid || cur.dataset.gid) === hadKey) cur.focus({ preventScroll: true }); }
+}
+function tkDrawDetail(reset) {
+  const t = TK.byId.get(TK.sel);
+  $("#tk-empty").hidden = !!t; $("#tk-form").hidden = !t;
+  if (!t) { $("#tk-empty-text").textContent = TK.rows.length ? "Select a ticket." : "No ticket yet."; TK.loaded = null; return; }
+  if (reset || TK.loaded?.id !== t.id || !tkDirty()) {
+    $("#tk-title").value = t.title || ""; $("#tk-note").value = t.note || "";
+    TK.loaded = { id: t.id, title: t.title || "", note: t.note || "" };
+    $("#tk-error").textContent = "";
+  }
+  tkButtons();
+  const done = t.state === "resolved", above = [];
+  for (let x = tkParent(t); x; x = tkParent(x)) above.unshift(x);
+  $("#tk-path").replaceChildren(h("span", {}, t.project ? nm(t.project) : "No project"),
+    ...above.flatMap((x) => [h("span", { class: "sep", "aria-hidden": "true" }, "›"), h("button", { type: "button", class: "ripple", title: plain(x.title), onclick: () => tkSelect(x.id) }, x.title)]),
+    h("span", { class: "sep", "aria-hidden": "true" }, "›"), h("span", { "aria-current": "true" }, t.short));
+  const st = $("#tk-state");
+  st.className = "chip " + (done ? "tk-done" : "tk-open"); st.textContent = done ? "resolved" : "open";
+  $("#tk-id").textContent = t.id;
+  $("#tk-resolve").hidden = done; $("#tk-reopen").hidden = !done;
+  const fact = (k, ...v) => [h("dt", {}, k), h("dd", {}, ...v)];
+  const msgs = (t.msgs || []).slice(-8);
+  $("#tk-facts").replaceChildren(...[
+    fact("What", ...(t.kind === "local" ? ["a ticket made by hand" + (t.made_by ? ` by ${nm(t.made_by)}` : "")] : [`a ${t.kind}`, " · ", tkWho(t)])),
+    fact("Handled by", tkHandler(t)),
+    fact("Shown to", t.shared_with ? `${nm(t.shared_with)} too: its computer keeps this ticket and its sub-tickets in step` : t.private ? "this computer only (private)" : "this computer only"),
+    fact("Opened", `${tkSince(t.opened)} · ${when(Date.parse(t.opened || ""))}`),
+    done ? fact("Resolved", `${tkSince(t.resolved_at)} by ${nm(t.resolved_by || "?")}`) : t.reopened_by ? fact("Reopened", `by ${nm(t.reopened_by)}`) : [],
+    msgs.length ? fact("Messages", ...msgs.map((i) => S.byId.has(i)
+      ? h("button", { type: "button", class: "msg-link", title: "Open this message", onclick: () => openMessage(i) }, i)
+      : h("span", { class: "mono dim", title: "No longer listed in Messages" }, i + " "))) : [],
+  ].flat());
+  const kids = TK.rows.filter((x) => x.parent === t.id);
+  $("#tk-kids-title").textContent = t.sub ? `Sub-tickets · ${t.sub - t.sub_open} of ${t.sub} resolved` : "Sub-tickets";
+  const bar = $("#tk-bar");
+  bar.hidden = !t.sub;
+  bar.setAttribute("aria-valuemax", t.sub || 0); bar.setAttribute("aria-valuenow", (t.sub || 0) - (t.sub_open || 0));
+  bar.firstElementChild.style.width = t.sub ? `${Math.round(100 * (t.sub - t.sub_open) / t.sub)}%` : "0";
+  $("#tk-kids").replaceChildren(...(kids.length ? kids.map((x) => {
+    const xd = x.state === "resolved";
+    return h("li", { class: xd ? "done" : "" },
+      h("button", { class: "tk-check ripple" + (xd ? " done" : ""), type: "button", "aria-label": (xd ? "Reopen " : "Resolve ") + plain(x.title),
+        title: xd ? "Resolved: click to reopen" : "Open: click to resolve", onclick: (e) => (xd ? tkReopen(x, e.currentTarget) : tkResolve(x, e.currentTarget)) }, svg(xd ? TK_ICON.done : TK_ICON.open)),
+      h("button", { class: "tk-open-btn ripple", type: "button", title: plain(x.title), onclick: () => tkSelect(x.id) }, x.title),
+      h("span", { class: "mono dim" }, x.short), tkChips(x));
+  }) : [h("li", { class: "none" }, "None. A specification, or a task with several parts, is split into sub-tickets: each is resolved when its part is done.")]));
+}
+function tkButtons() {
+  const d = tkDirty();
+  $("#tk-save").disabled = !d || !$("#tk-title").value.trim(); $("#tk-revert").disabled = !d;
+}
+async function tkAct(body, btn, okText) {
+  if (TK.busy) return null;
+  TK.busy = true; busy(btn, true);
+  try {
+    const r = await action(body);
+    if (!r.ok) { toast(tkErr(r), true); return r; }
+    if (okText) toast(okText);
+    await poll(true);
+    return r;
+  } catch (e) { toast(String(e.message || e), true); return null; } finally { TK.busy = false; busy(btn, false); }
+}
+async function tkResolve(t, btn) {
+  let all = false;
+  if (t.sub_open) {
+    if (!await tkConfirm(`Resolve ${nm(t.title)} and its ${t.sub_open} open sub-ticket${t.sub_open > 1 ? "s" : ""}?`,
+      "A ticket is resolved once all its sub-tickets are: this resolves them all at once. The other computer of the ticket and the session that handles it are told.", "Resolve all", false)) return;
+    all = true;
+  }
+  await tkAct({ action: "ticket_resolve", id: t.id, with_children: all }, btn, `Resolved ${t.short}`);
+}
+const tkReopen = (t, btn) => tkAct({ action: "ticket_reopen", id: t.id }, btn, `Reopened ${t.short}` + (tkParent(t)?.state === "resolved" ? ", and what is above it" : ""));
+async function tkRemove(t, btn) {
+  const open = t.state === "open" || t.sub_open > 0;
+  if (!await tkConfirm(`Remove ${nm(t.title)}` + (t.sub ? ` and its ${t.sub} sub-ticket${t.sub > 1 ? "s" : ""}` : "") + "?",
+    (open ? "It is still open: removing is not resolving, nobody is told it is done. " : "")
+    + (t.peer ? "The other computer keeps its own record of this ticket. " : t.shared_with ? `It is removed on the other computer (${nm(t.shared_with)}) too. ` : "") + "This cannot be undone.", "Remove", true)) return;
+  const back = tkParent(t)?.id || null;
+  const r = await tkAct({ action: "ticket_remove", id: t.id, force: true }, btn, `Removed ${t.short}`);
+  if (r?.ok && TK.sel === t.id) { TK.sel = back; TK.loaded = null; tkStore(); tkDrawTree(); tkDrawDetail(true); }
+}
+async function tkSelect(id, keepFocus) {
+  if (id === TK.sel) return;
+  if (tkDirty() && !await tkConfirm("Leave this ticket without saving?", "Your changes to its title or its note are not saved.", "Discard them", true)) return;
+  TK.sel = id; TK.loaded = null; tkStore();
+  for (let x = TK.byId.get(id); x; x = tkParent(x)) {  // what is above it unfolds, so that it shows
+    const key = tkParent(x)?.id ?? "p:" + (x.project || "");
+    TK.folded = TK.folded.filter((k) => k !== key);
+  }
+  tkDrawTree(); tkDrawDetail(true);
+  const li = $(`#tk-tree [data-tid="${CSS.escape(id)}"]`);
+  if (li) { $$('#tk-tree [role="treeitem"]').forEach((i) => (i.tabIndex = -1)); li.tabIndex = 0; if (keepFocus) li.focus({ preventScroll: true }); li.scrollIntoView({ block: "nearest" }); }
+}
+// the tree: pointer and keys, as the explorer's
+const tkVisible = () => $$('#tk-tree [role="treeitem"]').filter((li) => !li.parentElement.closest('[aria-expanded="false"]'));
+function tkFocus(li) { if (!li) return; $$('#tk-tree [role="treeitem"]').forEach((i) => (i.tabIndex = -1)); li.tabIndex = 0; li.focus(); }
+function tkToggle(li, open) {
+  if (!li.hasAttribute("aria-expanded")) return;
+  const want = open ?? li.getAttribute("aria-expanded") !== "true", key = li.dataset.tid || li.dataset.gid;
+  li.setAttribute("aria-expanded", String(want));
+  TK.folded = TK.folded.filter((x) => x !== key);
+  if (!want) TK.folded.push(key);
+  TK.folded = TK.folded.slice(-400); tkStore();
+}
+$("#tk-tree").addEventListener("click", (e) => {
+  const li = e.target.closest('[role="treeitem"]');
+  if (!li) return;
+  const t = TK.byId.get(li.dataset.tid);
+  const check = e.target.closest(".tk-check");
+  if (check && t) { t.state === "resolved" ? tkReopen(t, check) : tkResolve(t, check); return; }
+  if (e.target.closest(".twist") || !t) { tkToggle(li); tkFocus(li); return; }
+  tkSelect(t.id, true);
+});
+$("#tk-tree").addEventListener("keydown", (e) => {
+  const li = e.target.closest('[role="treeitem"]');
+  if (!li || e.target !== li) return;
+  const vis = tkVisible(), i = vis.indexOf(li), t = TK.byId.get(li.dataset.tid);
+  switch (e.key) {
+    case "ArrowDown": tkFocus(vis[i + 1]); break;
+    case "ArrowUp": tkFocus(vis[i - 1]); break;
+    case "Home": tkFocus(vis[0]); break;
+    case "End": tkFocus(vis.at(-1)); break;
+    case "ArrowRight":
+      if (li.getAttribute("aria-expanded") === "false") tkToggle(li, true);
+      else if (li.getAttribute("aria-expanded") === "true") tkFocus($('[role="treeitem"]', li.lastElementChild));
+      break;
+    case "ArrowLeft":
+      if (li.getAttribute("aria-expanded") === "true") tkToggle(li, false);
+      else tkFocus(li.parentElement.closest('[role="treeitem"]'));
+      break;
+    case "Enter": case " ": t ? tkSelect(t.id, true) : tkToggle(li); break;
+    case "Delete": if (t) tkRemove(t, null); break;
+    default: return;
+  }
+  e.preventDefault();
+});
+for (const r of $$('input[name="tk-show"]')) {
+  r.checked = r.value === TK.show;
+  r.addEventListener("change", () => { if (r.checked) { TK.show = r.value; tkStore(); tkDrawTree(); } });
+}
+$("#tk-filter").value = TK.filter;
+$("#tk-filter").addEventListener("input", (e) => { TK.filter = e.target.value; tkStore(); tkDrawTree(); });
+// the selected ticket
+$("#tk-title").addEventListener("input", tkButtons); $("#tk-note").addEventListener("input", tkButtons);
+$("#tk-revert").addEventListener("click", () => tkDrawDetail(true));
+$("#tk-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const t = TK.byId.get(TK.sel);
+  if (!t || !tkDirty()) return;
+  const title = $("#tk-title").value.trim(), note = $("#tk-note").value;
+  if (!title) { $("#tk-error").textContent = "A ticket needs a title."; $("#tk-title").focus(); return; }
+  $("#tk-error").textContent = "";
+  const body = { action: "ticket_edit", id: t.id };
+  if (title !== TK.loaded.title) body.title = title;
+  if (note !== TK.loaded.note) body.note = note;
+  TK.busy = true; busy($("#tk-save"), true);
+  try {
+    const r = await action(body);
+    if (!r.ok) { $("#tk-error").textContent = tkErr(r); return; }
+    TK.loaded = { id: t.id, title, note: note.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "") };
+    $("#tk-note").value = TK.loaded.note; $("#tk-title").value = title;
+    toast(`Saved ${t.short}`);
+    await poll(true);
+  } finally { TK.busy = false; busy($("#tk-save"), false); tkButtons(); }
+});
+$("#tk-resolve").addEventListener("click", (e) => { const t = TK.byId.get(TK.sel); if (t) tkResolve(t, e.currentTarget); });
+$("#tk-reopen").addEventListener("click", (e) => { const t = TK.byId.get(TK.sel); if (t) tkReopen(t, e.currentTarget); });
+$("#tk-remove").addEventListener("click", (e) => { const t = TK.byId.get(TK.sel); if (t) tkRemove(t, e.currentTarget); });
+$("#tk-add").addEventListener("click", () => tkOpenAdd(TK.byId.get(TK.sel) || null));
+$("#tk-new").addEventListener("click", () => tkOpenAdd(null));
+async function tkQuickAdd() {
+  const t = TK.byId.get(TK.sel), title = $("#tk-quick").value.trim();
+  if (!t || !title) { $("#tk-quick").focus(); return; }
+  const r = await tkAct({ action: "ticket_add", parent: t.id, title }, $("#tk-quick-add"), null);
+  if (r?.ok) { $("#tk-quick").value = ""; $("#tk-quick").focus(); toast(tkErr(r)); }
+}
+$("#tk-quick-add").addEventListener("click", tkQuickAdd);
+$("#tk-quick").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); tkQuickAdd(); } });
+// a new ticket, or a sub-ticket of `parent`
+function tkOpenAdd(parent) {
+  const dlg = $("#tk-dialog");
+  dlg.dataset.parent = parent?.id || "";
+  setRich($("#tk-dialog-title"), parent ? `New sub-ticket of ${nm(parent.title)}` : "New ticket");
+  setRich($("#tk-dialog-where"), parent ? `A part of ${parent.short}. ` + (parent.state === "resolved" ? "That ticket is resolved: it opens again with this new part. " : "")
+    + (tkHandler(parent).startsWith("nobody") ? "" : `Handled by ${tkHandler(parent)}.`)
+    : "A ticket of your own, with no message: the sessions of its project are told at their start, and one takes it.");
+  $("#tkd-title").value = ""; $("#tkd-note").value = ""; $("#tkd-error").textContent = "";
+  $("#tkd-project-field").hidden = !!parent;
+  const projects = [...new Set([...(S.snap?.tickets?.projects || []), ...TK.rows.map((t) => t.project).filter(Boolean)])].sort();
+  $("#tkd-project").replaceChildren(h("option", { value: "" }, "No project"), ...projects.map((p) => h("option", { value: p }, p)));
+  $("#tkd-project").value = TK.byId.get(TK.sel)?.project || "";
+  const shared = parent && parent.shared_with;
+  $("#tkd-private-row").hidden = !shared; $("#tkd-private-help").hidden = !shared; $("#tkd-private").checked = false;
+  if (shared) setRich($("#tkd-private-help"), `The sub-tickets of this ticket are shown to ${nm(parent.shared_with)}, on its computer. On: this one, and what goes under it, stays on this computer.`);
+  dlg.showModal(); $("#tkd-title").focus();
+}
+$("#tk-dialog-form").addEventListener("submit", async (e) => {
+  if (e.submitter?.value !== "ok") return;
+  e.preventDefault();
+  const dlg = $("#tk-dialog"), title = $("#tkd-title").value.trim();
+  if (!title) { $("#tkd-error").textContent = "A ticket needs a title."; $("#tkd-title").focus(); return; }
+  $("#tkd-error").textContent = "";
+  busy($("#tkd-ok"), true);
+  try {
+    const r = await action({ action: "ticket_add", parent: dlg.dataset.parent || undefined, title, note: $("#tkd-note").value,
+      private: $("#tkd-private").checked && !$("#tkd-private-row").hidden, project: dlg.dataset.parent ? undefined : $("#tkd-project").value });
+    if (!r.ok) { $("#tkd-error").textContent = tkErr(r); return; }
+    const m = /ADDED (#\S+)/.exec(r.out || "");
+    if (m && !tkDirty()) TK.want = m[1];
+    dlg.close("ok");
+    toast(m ? `Added ${m[1]}` : "Added");
+    await poll(true);
+  } finally { busy($("#tkd-ok"), false); }
+});
+// another place in the tree
+$("#tk-move").addEventListener("click", () => {
+  const t = TK.byId.get(TK.sel);
+  if (!t) return;
+  const inside = new Set(), kidsOf = tkKidsOf();
+  (function down(x) { inside.add(x.id); (kidsOf.get(x.id) || []).forEach(down); })(t);
+  const sel = $("#tkm-parent"), byProject = new Map();
+  for (const x of TK.rows) if (!inside.has(x.id)) { const k = x.project || ""; if (!byProject.has(k)) byProject.set(k, []); byProject.get(k).push(x); }
+  sel.replaceChildren(h("option", { value: "none" }, "Nothing: a ticket on its own"),
+    ...[...byProject.keys()].sort().map((k) => h("optgroup", { label: k || "No project" },
+      byProject.get(k).map((x) => h("option", { value: x.id }, "  ".repeat(x.depth) + `${plain(x.title)} (${x.short})` + (x.state === "resolved" ? " · resolved" : ""))))));
+  sel.value = tkParent(t)?.id || "none";
+  setRich($("#tk-move-title"), `Move ${nm(t.title)}`);
+  setRich($("#tk-move-text"), (t.sub ? `Its ${t.sub} sub-ticket${t.sub > 1 ? "s" : ""} move with it. ` : "")
+    + (t.shared_with && !t.peer ? `It is shown to ${nm(t.shared_with)}: it moves only inside the ticket they share.` : "An open ticket moved under a resolved one opens that one again."));
+  $("#tkm-error").textContent = "";
+  $("#tk-move-dialog").showModal(); sel.focus();
+});
+$("#tk-move-form").addEventListener("submit", async (e) => {
+  if (e.submitter?.value !== "ok") return;
+  e.preventDefault();
+  const t = TK.byId.get(TK.sel), parent = $("#tkm-parent").value;
+  if (!t) return;
+  if (parent === (tkParent(t)?.id || "none")) { $("#tk-move-dialog").close("same"); return; }
+  busy($("#tkm-ok"), true);
+  try {
+    const r = await action({ action: "ticket_edit", id: t.id, parent });
+    if (!r.ok) { $("#tkm-error").textContent = tkErr(r); return; }
+    $("#tk-move-dialog").close("ok");
+    toast(`Moved ${t.short}`);
+    await poll(true);
+    tkSelect(t.id);
+  } finally { busy($("#tkm-ok"), false); }
+});
 
 showTab(DEEP.get("tab") || localStorage.getItem("mmbox-console-tab") || "messages");
 if (DEEP.get("msg")) openWhenListed(DEEP.get("msg"));

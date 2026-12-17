@@ -79,10 +79,11 @@ UA = os.environ.get("MMBOX_USER_AGENT") or "mmbox"
 B32 = "0123456789abcdefghjkmnpqrstvwxyz"  # Crockford base32, lowercase: path-safe, no I/L/O/U
 RIGHTS = ("execute", "ask", "archive")
 KINDS = ("task", "request", "info", "reply", "ack", "revoke", "introduce", "ping", "pong", "forward", "notice", "transport",
-         "retire", "link", "question", "answer", "recap")  # question / answer / recap: between a box and the operator's
-# console only (a recap: what a session did, sent by `done` when its work is over; the console keeps it until deleted)
-CAPS = ["transport", "retire", "chan", "link", "attach", "grant"]  # what this client understands (tool kinds, reading channels,
-# files attached to a message): a peer sends them only to those that list them
+         "retire", "link", "question", "answer", "recap", "grant", "ticket")  # question / answer / recap: between a box
+# and the operator's console only (a recap: what a session did, sent by `done` when its work is over; the console keeps
+# it until deleted); grant, ticket: the tool's own (what a computer takes from another; a shared ticket's state)
+CAPS = ["transport", "retire", "chan", "link", "attach", "grant", "ticket"]  # what this client understands (tool kinds,
+# reading channels, files attached to a message): a peer sends them only to those that list them
 SEND_KINDS = KINDS[:5]  # the others are sent by their own commands (revoke, introduce) or by the tool itself
 PAIR_TTL = 600
 EXIT_TIMEOUT, EXIT_PAIR, EXIT_GONE, EXIT_TWICE, EXIT_DETACHED, EXIT_DONE = 3, 4, 5, 6, 7, 8
@@ -114,9 +115,10 @@ SLOW_RTT_MS = float(os.environ.get("MMBOX_SLOW_RTT_MS", "300"))  # a service thi
 START_SYNC_S = 20.0  # `start` waits this long at most for the other open sessions' links (the rest goes on meanwhile)
 # One request to a service, long polls aside: `start` lowers it (a slow VPN must not hold a session without listener)
 CALL_TIMEOUT = [float(os.environ.get("MMBOX_CALL_TIMEOUT_S", "40"))]
-SILENT = ("pinged", "pong", "link", "transport", "retired", "introduced", "granted", "refused", "confined", "lapsed")  # bookkeeping done by the tool itself: never
+SILENT = ("pinged", "pong", "link", "transport", "retired", "introduced", "granted", "refused", "confined", "lapsed",
+          "ticketed")  # bookkeeping done by the tool itself: never
 # wakes the agent (an introduced session is trusted by the tool on its own: the agent would only read "nothing to do")
-TOOL_KINDS = ("ping", "pong", "notice", "forward", "transport", "retire", "link", "introduce", "grant")  # never relayed
+TOOL_KINDS = ("ping", "pong", "notice", "forward", "transport", "retire", "link", "introduce", "grant", "ticket")  # never relayed
 # Boxes that never close: the machine box (every session of the computer) and the project boxes (every session of one
 # project: the folder it runs in). A project box is the profile PROJECT_PREFIX + its key, a child of the machine box.
 SHARED_ROLES = ("machine", "project", "butler")  # the butler's box (mmbox_daemon.py): read by the daemon alone
@@ -124,7 +126,7 @@ PROJECT_PREFIX = "project-"
 QUEUED: set = set()  # messages of this process the service did not accept yet (memories closed): retried later
 QUEUE_NOTES: list | None = None  # `start` collects the queued sends here and says them in one line
 ALERTED: list = []  # alert batches this process printed (a listener returns on them: the user must hear of them)
-QUIET_KINDS = ("ping", "pong", "notice", "transport", "retire", "link", "grant")  # nothing for the user to process
+QUIET_KINDS = ("ping", "pong", "notice", "transport", "retire", "link", "grant", "ticket")  # nothing for the user to process
 EPHEMERAL_KINDS = ("ping", "pong", "notice", "introduce")  # worth nothing once their session's box closed: the relay
 # consumes them there (logged in that box's own log; an introduction also reached the machine box, whose peers a box
 # opened again inherits); transport, retire and link stay, its session uses them if it comes back
@@ -140,7 +142,7 @@ REMIND_AFTER_S = float(os.environ.get("MMBOX_REMIND_AFTER_DAYS", "3")) * 86400
 REMIND_LOCK_S = int(float(os.environ.get("MMBOX_REMIND_LOCK_DAYS", "3")) * 86400)
 REMIND_LOCK = os.environ.get("MMBOX_REMIND_LOCK_NAME", "remind")
 PASSIVE_CMDS = ("sessions", "remind", "selftest", "whoami", "check", "server", "peers", "log", "show", "sent", "alerts", "link",
-                "boxes", "collector", "tune", "rights", "person")
+                "boxes", "collector", "tune", "rights", "person", "tickets", "ticket")
 COL_LEVELS = ("off", "meta", "subject", "full")  # what this computer tells a service's collector (`collector enable`)
 COL_MAX_BODY = 48_000  # a body longer than this reaches the collector cut
 # read-only: not a sign that the profile's session is alive, never a reason to open a closed box again (with
@@ -1631,7 +1633,7 @@ def sync_local_links(user: str | None = None) -> None:
             gw_sync(b)
 
 
-BOOKKEEPING_KINDS = ("transport", "link", "introduce", "retire", "ping", "pong", "grant")  # sent by the tool itself, redone when needed
+BOOKKEEPING_KINDS = ("transport", "link", "introduce", "retire", "ping", "pong", "grant", "ticket")  # sent by the tool itself, redone when needed
 
 
 def retired_dest(peers: dict, peer: dict) -> str | None:
@@ -2696,10 +2698,11 @@ RECEIPT_TTL_S = max(float(os.environ.get("MMBOX_RECEIPT_DAYS", "7")) * 86400, EX
 ALERT_KEEP_S = float(os.environ.get("MMBOX_ALERT_DAYS", "30")) * 86400
 TIDY_EVERY_S = 600
 FINAL = ("execute", "ask", "archived", "rejected", "expired", "interrupted", "done", "tombstone", "consumed", "introduced",
-         "pinged", "pong", "notice", "forwarded", "purged", "relayed", "answer", "refused", "granted", "confined", "lapsed")
+         "pinged", "pong", "notice", "forwarded", "purged", "relayed", "answer", "refused", "granted", "confined", "lapsed",
+         "ticket", "ticketed")
 # A message nobody took before it expired (EXPIRE_S). What asks for something, or answers, is the backlog: the user
 # decides. The rest is disposable, and the tool sees to it by itself:
-STALE_APPLY = ("introduce", "transport", "retire", "grant")  # the tool's own bookkeeping: a state that still holds, recorded
+STALE_APPLY = ("introduce", "transport", "retire", "grant", "ticket")  # the tool's own bookkeeping: a state that still holds, recorded
 STALE_LAPSE = ("ping", "pong", "link", "notice", "ack", "info")  # a moment's signal, or information: archived unread
 
 
@@ -2911,7 +2914,8 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
     peers = peers_load(me.local)
     mine = host_facts(me.local)
     out, alerts, purged_by_peer, stale, pings, transports, retires, links_in, reopened = [], [], {}, [], [], [], [], [], []
-    refused, grants, wide = [], [], {}
+    refused, grants, wide, ticket_tells = [], [], {}, []
+    taker_profile = announce.profile if me.role in SHARED_ROLES and announce is not None else me.local.profile
     st = me.local.load("state.json", {}) or {}
     seen = dict(st.get("seen") or {})
 
@@ -3001,6 +3005,8 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
                     status, item["reason"] = "rejected", "a `grant` only comes from a paired machine"
                 else:
                     grants.append((mid, p))
+            elif kind == "ticket":  # a ticket shared with that computer: its tree, merged by the tool
+                status = ticket_safely(ticket_on_wire, me, mid, peer, p, item, taker_profile, every(), ticket_tells) or "ticketed"
             elif kind == "forward":  # relayed from a session that did not answer: the rights of the original sender
                 status = "forwarded"
                 fw0 = p.get("forwarded") if isinstance(p.get("forwarded"), dict) else {}
@@ -3048,6 +3054,8 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
             alerts.append(("rejected", peer, msg_id, age, item["reason"]))
         if time.monotonic() - t_won > LEASE_S / 2:  # too slow to be sure nobody recovered it: leave it to them
             return None
+        if p is not None and action == "deliver":  # a task or a request handed to an agent is a ticket, open until resolved
+            ticket_safely(ticket_on_receive, me, item, taker_profile, every(), ticket_tells)
         # local log first: if we die after this line, the take left behind makes the next pass report it
         seen[msg_id] = item["status"]
         taker = {"taken_by": {"profile": announce.profile, "id": (announce.load("identity.json", {}) or {}).get("id"),
@@ -3265,6 +3273,8 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
         if q and not q.get("revoked_by_peer") and p.get("kind") not in ("ack", "revoke"):  # never a notice about a notice
             send_payload(me, mid, q, project, f"not delivered: {p.get('subject', '')}"[:200],
                          refusal_text(me, who, p, key, how), "ack", msg_id, False)
+    for changed, root in ticket_tells:  # what this pass changed in tickets shared with other computers than its source
+        ticket_safely(tickets_tell, me, changed, skip_root=root)
     if me.role == "machine" and people_conf() and out:
         grants_sync(me)  # a machine whose client we now know reads it is told what this computer takes from it
     if notify_sender:
@@ -4000,6 +4010,8 @@ TAGS = {"introduced": "INTRODUCED: a new session of this peer, trusted with the 
         "lapsed": f"LAPSED: unread after {EXPIRE_S / 3600:g} h and it asked for nothing; archived by the tool (nothing to do)",
         "refused": "REFUSED by the tool: outside what its sender's person reaches on this computer; never act on it",
         "granted": "GRANT: what that computer takes from this one (recorded, `peers` shows it)",
+        "ticket": "TICKET: the other computer changed a ticket this session handles or asked for (recorded by the tool; "
+                  "take it into account in your work, nothing to answer)",
         "interrupted": "INTERRUPTED delivery, recovered: do not act on it without the user"}
 
 
@@ -4034,6 +4046,16 @@ def print_items(items: list[dict], as_json: bool, show_archived: bool = False) -
             hidden += 1
             continue
         p = it["payload"]
+        if it["status"] == "ticket":  # a shared ticket changed on the other computer: what changed, no body
+            k, T = it.get("ticket") or {}, tickets_module()
+            print(f"=== [{TAGS['ticket']}] from {it['peer']} ({p.get('from_user')} · {p.get('label', '')})\n"
+                  f"id {it['id']} · {p['ts']} · ticket {k.get('short') or p.get('subject', '')} "
+                  f"{json.dumps(k.get('title') or '', ensure_ascii=False)} ({k.get('state') or '?'}"
+                  + (f" · {k['sub'] - k['sub_open']}/{k['sub']} sub-tickets resolved" if k.get("sub") else "") + ")")
+            for c in it.get("ticket_changes") or []:
+                print("- " + (ticket_change_text(T, c) if T else str(c)))
+            print(f"(`mmbox.py ticket show {k.get('short') or ''}`: the whole tree)\n")
+            continue
         if it["status"] in ("expired", "interrupted") and not show_archived:  # archived: the body only on request
             print(f"--- [{TAGS[it['status']]}] {it['id']} from {it['peer']} · {p['ts']} · {p.get('kind')}: "
                   f"{p.get('subject', '')} (body: inbox --all)\n")
@@ -4065,7 +4087,7 @@ def print_items(items: list[dict], as_json: bool, show_archived: bool = False) -
             v = p["via_session"]
             print(f"answered by: session {v.get('label')} ({v.get('id')}, agent session {v.get('session_id') or 'unknown'}), "
                   f"through its machine box")
-        for line in person_lines(it):
+        for line in person_lines(it) + ticket_lines(it):
             print(line)
         if isinstance(p.get("answer"), dict) and p["answer"].get("decision") in ("accept", "decline"):
             an = p["answer"]  # the user's decision on a message this box asked them about, taken in the console
@@ -5293,6 +5315,8 @@ def cmd_start(a, local: Local):
         print(note)
     if oq := open_questions_text(local, "wait"):
         print(oq)
+    if tk := ticket_safely(tickets_recall, local, "start"):
+        print(tk)
     if cw := codex_watching(Me(local).session_id):
         print(f"NEXT: nothing to start: the Codex hook listens for this session (pid {cw}) and wakes it when a message "
               f"arrives (a notification that gives the command to read it). Do not run `wait` yourself.")
@@ -6207,6 +6231,8 @@ def cmd_done(a, local: Local):
         if qs:
             print(f"note: {len(qs)} question(s) of this box still wait in the console"
                   + (": their answers will go to the machine box" if mode == "close" else ""), file=sys.stderr)
+        if tk := ticket_safely(tickets_recall, local, "done"):
+            print(tk)
     if mode == "close":
         close_session(me, project, "work done" + (" (recap sent to the operator)" if sent else ""),
                       (lambda t: None) if a.json else print)
@@ -7499,6 +7525,7 @@ def send_payload(me: Me, peer_id: str, peer: dict, project: str, subject: str, b
                   + f"): queued, sent again by itself (next try in {retry_in(why, 1):g} s; `outbox` shows the queue)",
                   file=sys.stderr)
         QUEUED.add(msg_id)
+        ticket_safely(ticket_on_send, me, peer_id, peer, payload, ((extra or {}).get("via_session") or {}).get("profile"))
         return msg_id
     if not via:
         store = Store(me.local)
@@ -7516,6 +7543,7 @@ def send_payload(me: Me, peer_id: str, peer: dict, project: str, subject: str, b
         sender = ((extra or {}).get("via_session") or {}).get("profile") or (me.local.profile if me.role != "machine" else None)
         if sender:
             note_sender(msg_id, sender)
+    ticket_safely(ticket_on_send, me, peer_id, peer, payload, ((extra or {}).get("via_session") or {}).get("profile"))
     return msg_id
 
 
@@ -8001,6 +8029,597 @@ def borrowed_box(me: Me) -> str | None:
             f"own box (`start --session <name>`), and say in the body whom it continues.")
 
 
+# ---------------------------------------------------------------- tickets (client/mmbox_tickets.py; PROTOCOL.md "Tickets")
+# A task or a request is a ticket: open until an agent or the user says it is resolved, with sub-tickets when the work
+# has parts. One registry per computer, in the machine profile's folder; a ticket exchanged with another computer is
+# told to it by the tool (kind `ticket`, to the clients that read it). A ticket matters less than a message: nothing
+# here stops a send or a pass (ticket_safely).
+TICKET_KINDS = ("task", "request")
+TICKET_SKIP = TOOL_KINDS + ("ack", "revoke", "question", "answer", "recap", "op")  # never part of a ticket
+
+
+def tickets_module():
+    """client/mmbox_tickets.py (the tickets' registry and rules), beside this file; None with an older clone."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        import mmbox_tickets
+        return mmbox_tickets
+    except ImportError:
+        return None
+
+
+def tickets_store() -> Local:
+    """Where this computer keeps its tickets: the machine profile's folder, whichever box asks."""
+    return Local(MACHINE_PROFILE)
+
+
+def ticket_safely(fn, *args, **kw):
+    """A ticket hook of a send or of a pass: what goes wrong in it is said, never raised."""
+    try:
+        return fn(*args, **kw)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        print(f"mmbox: tickets: {type(exc).__name__}: {exc} (the message itself is not affected)", file=sys.stderr)
+        return None
+
+
+def peer_root(peers: dict, pid: str | None) -> str | None:
+    """The machine a peer box belongs to: the box that introduced it, or itself."""
+    q = peers.get(pid or "") or {}
+    return q.get("introduced_by") or q.get("retired_machine") or pid
+
+
+def ticket_peer(b: Me, pid: str) -> tuple[str, dict] | None:
+    """The box of the other side to tell about a ticket, as box `b` reaches it: the peer itself while it is open, else
+    where its messages go (its project's box, its machine's). None when `b` may not write to it, or when its client
+    does not say it reads tickets (an older one would show its agent a message it has nothing to do with)."""
+    peers = peers_load(b.local)
+    q = peers.get(pid)
+    if q and q.get("retired_at"):
+        pid = retired_dest(peers, q) or ""
+        q = peers.get(pid)
+    if not q or q.get("local_profile") or q.get("operator") or q.get("revoked_at") or q.get("revoked_by_peer") \
+            or rights_of(peers, q) is None or "ticket" not in (q.get("caps") or []):
+        return None
+    return pid, q
+
+
+def tickets_tell(me: Me | None, changed=(), anchors=(), skip_root: str | None = None) -> list[str]:
+    """Tell the other computers what changed in the tickets they share: for each ticket of `changed`, every exchanged
+    ticket above it (its anchors, see mmbox_tickets) has its tree sent again to its peer, and so have those named in
+    `anchors` (what a removal left). Through `me` when it reaches that peer, else through the machine box.
+    `skip_root`: the machine that made the change, which knows. The aliases told."""
+    T = tickets_module()
+    if not T:
+        return []
+    reg = T.load(tickets_store())
+    todo = [a for a in anchors if a in reg["tickets"]]
+    for i in changed:
+        t = reg["tickets"].get(i)
+        todo += [a for a in (T.anchors(reg, t) if t else []) if a not in todo]
+    boxes = [b for b in (me, machine_me(None, active_only=False)) if b and not b.closed_at]
+    boxes = [b for n, b in enumerate(boxes) if b.id not in [x.id for x in boxes[:n]]]
+    told = []
+    for aid in dict.fromkeys(todo):
+        a = reg["tickets"][aid]
+        for b in boxes if a.get("peer") else []:
+            if skip_root and peer_root(peers_load(b.local, scoped=False), a["peer"]) == skip_root:
+                break
+            if not (dest := ticket_peer(b, a["peer"])):
+                continue
+            pid, q = dest
+            send_payload(b, pid, q, q.get("project") or b.conf.get("project") or "",
+                         f"ticket {T.short(aid)}: {a.get('title')}"[:200],
+                         "The state of a ticket this computer shares with yours, and of its sub-tickets: kept in step by "
+                         "the tool, nothing to do.", "ticket", None, False, extra={"ticket": T.tree_wire(reg, a)})
+            told.append(q.get("alias") or pid)
+            break
+    return told
+
+
+def ticket_note(T, store: Local, t: dict, what: str) -> dict:
+    """What an item says of its ticket."""
+    reg = T.load(store)
+    t = reg["tickets"].get(t["id"]) or t
+    sub = T.subtree(reg, t)[1:] if t["id"] in reg["tickets"] else []
+    return {"id": t["id"], "short": T.short(t["id"]), "title": t.get("title"), "state": t.get("state"), "what": what,
+            "sub": len(sub), "sub_open": sum(1 for x in sub if x.get("state") == "open"),
+            "parent": t.get("parent"), "dir": T.direction(reg, t) if t["id"] in reg["tickets"] else None}
+
+
+def ticket_on_send(me: Me, peer_id: str, peer: dict, payload: dict, sender: str | None) -> None:
+    """A message that just left, as the tickets see it: a task or a request opens a ticket here, asked by `sender`
+    (the session that wrote it); an answer inside a ticket joins it, and resolves it when it says so (`resolves`); a
+    new task or request written inside a ticket this side asked reopens it."""
+    T = tickets_module()
+    kind = payload.get("kind")
+    if not T or kind in TICKET_SKIP:
+        return
+    opens, re_, msg_id = kind in TICKET_KINDS, str(payload.get("re") or ""), payload["id"]
+    if not opens and not re_:
+        return
+    store = tickets_store()
+    if not opens and not T.of_message(T.load(store), re_):
+        return  # an answer to what is no ticket
+    local, asker = peer.get("local_profile"), sender or me.local.profile
+    by = (payload.get("via_session") or {}).get("label") or me.label
+    skip = {}
+
+    def go(reg):
+        t = T.of_message(reg, re_) if re_ else None
+        par = str(payload.get("parent") or "")
+        if opens and (not t or par in reg["tickets"]):
+            new = dict(kind=kind, asker=asker, owner=local or None, peer=None if local else peer_id,
+                       peer_name=None if local else peer.get("alias"), opened=payload.get("ts"), by=by,
+                       project=project_key((Local(asker).load("config.json", {}) or {}).get("work_project")))
+            try:
+                changed = T.open_ticket(reg, msg_id, payload.get("subject"), parent=par or None, **new)
+            except T.Refused:  # too deep, too many: a ticket all the same, on its own
+                changed = T.open_ticket(reg, msg_id, payload.get("subject"), **new)
+            if changed:
+                T.add_message(reg, changed[0], msg_id)
+            return [x["id"] for x in changed[1:]]  # the peer learns the ticket itself from the message
+        if not t:
+            return []
+        T.add_message(reg, t, msg_id)
+        changed = []
+        if payload.get("resolves"):
+            try:
+                changed = T.resolve(reg, t, f"the enclosure of {t['enclosure']}" if t.get("enclosure") and not sender else by,
+                                    with_children=bool(payload.get("resolves_sub")))
+            except T.Refused:
+                pass  # checked before the send (cmd_send)
+        elif opens and t["state"] == "resolved" and T.direction(reg, t) != "in":
+            changed = T.reopen(reg, t, by)  # asked again, in the same ticket
+        ids = [x["id"] for x in changed]
+        if ids == [t["id"]] and t.get("peer") and not local:
+            skip["root"] = peer_root(peers_load(me.local, scoped=False), peer_id)  # the message itself says it
+        return ids
+    changed = T.change(store, go)
+    if changed:  # from the session's own box when it has one: what the other side answers about it comes back there
+        tickets_tell((load_me(sender) if sender else None) or me, changed, skip_root=skip.get("root"))
+
+
+def ticket_on_receive(me: Me, item: dict, taker: str | None, peers: dict, tells: list | None = None,
+                      enclosure: str | None = None) -> None:
+    """A message handed to an agent of this computer (`execute`, `ask`, or relayed with such rights), as the tickets
+    see it: a task or a request opens a ticket this computer owes, handled by `taker` (the session that takes it;
+    `enclosure`: a person's enclosure instead); an answer inside a ticket joins it and may resolve it. `item` gets a
+    `ticket` note. What must be told to other computers goes to `tells` (told by the caller once its pass is over),
+    or is told at once without it."""
+    T = tickets_module()
+    if not T:
+        return
+    p, status = item.get("payload") or {}, item.get("status")
+    if status == "forwarded":
+        fw = p.get("forwarded") if isinstance(p.get("forwarded"), dict) else {}
+        m = fw.get("original") if isinstance(fw.get("original"), dict) else None
+        if not m or item.get("orig_rights") not in ("execute", "ask"):
+            return
+        sender = str(m.get("from") or "")
+        name = (fw.get("original_sender") or {}).get("alias") or (peers.get(sender) or {}).get("alias") or sender
+    elif status in ("execute", "ask"):
+        m, sender, name = p, item["peer_id"], item["peer"]
+    else:
+        return
+    by = str((m.get("via_session") or {}).get("label") or m.get("label") or name)  # the box that wrote, as it names itself
+    kind, msg_id = m.get("kind"), str(m.get("id") or item["id"])
+    opens, re_ = kind in TICKET_KINDS, str(m.get("re") or "")
+    if kind in TICKET_SKIP or (not opens and not re_):
+        return
+    store = tickets_store()
+    reg0 = T.load(store)
+    res = "" if opens else str(m.get("resolves") or "")  # the ticket an answer settles, when its `re` is unknown here
+    if not opens and not T.of_message(reg0, re_) and res not in reg0["tickets"] and msg_id not in reg0["tickets"]:
+        return
+    local = (peers.get(sender) or {}).get("local_profile")
+    root = None if local else peer_root(peers, sender)
+    out: dict = {}
+
+    def party(reg, t) -> bool:  # the sender is one side of this ticket, or of a ticket above it
+        return bool(local) or any(x.get("peer") and peer_root(peers, x["peer"]) == root for x in T.chain(reg, t))
+
+    def go(reg):
+        ts = reg["tickets"]
+        known, t = ts.get(msg_id), (T.of_message(reg, re_) if re_ else None) or ts.get(res)
+        if t and not party(reg, t):
+            t = None
+        par = str(m.get("parent") or "")
+        par = par if par in ts and party(reg, ts[par]) else ""
+        if known:  # a ticket here already: asked by a session of this computer, or relayed, given back, moved
+            if known.get("origin") != "peer" and not known.get("enclosure") and (taker or enclosure):
+                known["owner"] = None if enclosure else taker
+                if enclosure:
+                    known["enclosure"] = enclosure
+            out.update(t=known, what="handed")
+            return []
+        if opens and (not t or par):
+            new = dict(kind=kind, asker=local or None, owner=None if enclosure else taker, enclosure=enclosure,
+                       peer=None if local else sender, peer_name=None if local else name, opened=m.get("ts"), by=by,
+                       project=(project_key((Local(taker).load("config.json", {}) or {}).get("work_project")) if taker else None)
+                       or message_project(m))
+            try:
+                changed = T.open_ticket(reg, msg_id, m.get("subject"), parent=par or None, **new)
+            except T.Refused:
+                changed = T.open_ticket(reg, msg_id, m.get("subject"), **new)
+            T.add_message(reg, changed[0], msg_id)
+            out.update(t=changed[0], what="opened")
+            return [x["id"] for x in changed]
+        if not t:
+            return []
+        T.add_message(reg, t, msg_id)
+        if t.get("peer") and not local and peer_root(peers, t["peer"]) == root:  # the box that writes is the one to tell
+            vs = str((m.get("via_session") or {}).get("id") or "")
+            dest = vs if vs in peers and not peers[vs].get("retired_at") else sender
+            t["peer"], t["peer_name"] = dest, (peers.get(dest) or {}).get("alias") or t.get("peer_name")
+        changed, what = [], "joined"
+        if m.get("resolves"):
+            try:
+                changed = T.resolve(reg, t, by, with_children=bool(m.get("resolves_sub")))
+                what = "resolved"
+            except T.Refused:
+                what = "claimed"  # its sender says resolved; sub-tickets are open here
+        elif opens and t["state"] == "resolved" and T.direction(reg, t) == "in":
+            changed, what = T.reopen(reg, t, by), "reopened"
+        out.update(t=t, what=what)
+        return [x["id"] for x in changed]
+    changed = T.change(store, go)
+    if out.get("t") and str(item.get("id") or "") not in ("", msg_id):  # relayed: an answer to the relay finds the ticket too
+        T.change(store, lambda reg: reg["msgs"].__setitem__(str(item["id"]), out["t"]["id"]) if out["t"]["id"] in reg["tickets"] else None)
+    if out.get("t"):
+        item["ticket"] = ticket_note(T, store, out["t"], out["what"])
+    if changed and tells is not None:
+        tells.append((changed, root))
+    elif changed:
+        tickets_tell(me, changed, skip_root=root)
+
+
+def ticket_on_wire(me: Me, mid: str, peer: dict, p: dict, item: dict, taker: str | None, peers: dict, tells: list) -> str:
+    """A `ticket` message: the tree of a ticket this computer shares with its sender, merged here (mmbox_tickets
+    apply_wire: only that tree, the newest change of each ticket wins). `ticket` when it changed something the session
+    reading it handles or asked (shown to it), else `ticketed` (recorded by the tool, nothing shown)."""
+    T = tickets_module()
+    wire = p.get("ticket") if isinstance(p.get("ticket"), dict) else None
+    if not T or not wire or peer.get("local_profile") or peer.get("operator"):
+        item["reason"] = "no ticket in it" if T else "this client has no tickets"
+        return "ticketed"
+    root, out = peer_root(peers, mid), {}
+
+    def go(reg):
+        a = reg["tickets"].get(str(wire.get("anchor") or ""))
+        if not a or not a.get("peer") or peer_root(peers, a["peer"]) != root:
+            out["why"] = "no ticket shared with its sender bears that id"
+            return
+        _, changes, back = T.apply_wire(reg, wire, str(p.get("label") or peer.get("alias") or mid))
+        old = peers.get(a["peer"]) or {}
+        if not peer.get("retired_at") and (peer.get("introduced_by") or not old or old.get("retired_at")):
+            # the session that writes is the one to tell; its machine box speaking for it does not replace it
+            a["peer"], a["peer_name"] = mid, peer.get("alias") or a.get("peer_name")
+        own = {x for c in changes for t in T.chain(reg, reg["tickets"].get(c["id"]) or a) for x in (t.get("owner"), t.get("asker")) if x}
+        out.update(a=dict(a), changes=changes, back=back, own=own | {x for x in (a.get("owner"), a.get("asker")) if x})
+    T.change(tickets_store(), go)
+    if out.get("why"):
+        item["reason"] = out["why"]
+        return "ticketed"
+    changes = out["changes"]
+    if changes or out["back"]:
+        tells.append(([c["id"] for c in changes if c["what"] != "removed"] + [out["a"]["id"]], None if out["back"] else root))
+    if not changes or not (me.role == "session" or (taker and taker in out["own"])):
+        return "ticketed"
+    item["ticket"] = ticket_note(T, tickets_store(), out["a"], "changed")
+    item["ticket_changes"] = changes[:40]
+    return "ticket"
+
+
+def ticket_change_text(T, c: dict) -> str:
+    what = {"added": "added", "resolved": "resolved", "reopened": "reopened", "renamed": "renamed to", "noted": "new note on",
+            "moved": "moved", "removed": "removed"}.get(c.get("what"), str(c.get("what")))
+    return (f"{what} {T.short(c.get('id'))} {json.dumps(c.get('title') or '', ensure_ascii=False)}"
+            + (f" under {T.short(c['under'])}" if c.get("under") else "")
+            + (f" by {c['by']}" if c.get("by") and c.get("what") in ("resolved", "reopened") else ""))
+
+
+def ticket_lines(it: dict) -> list[str]:
+    """The line an item shows about its ticket: what to do with it."""
+    k, T = it.get("ticket"), tickets_module()
+    if not isinstance(k, dict) or not T:
+        return []
+    head = f"ticket: {k.get('short')} {json.dumps(k.get('title') or '', ensure_ascii=False)}"
+    subs = f" · {k['sub'] - k['sub_open']}/{k['sub']} sub-tickets resolved" if k.get("sub") else ""
+    what = k.get("what")
+    if what in ("opened", "handed", "reopened") and k.get("state") == "open":
+        return [f"{head} · {'opened by this message' if what == 'opened' else 'open again' if what == 'reopened' else 'open'}"
+                f"{subs}. It stays open until it is resolved: `send … --re {k.get('id')} --resolve` with the answer that "
+                f"settles it, or `ticket resolve {k.get('short')}`. A specification, or several separable parts: split it "
+                f"first (`ticket add --parent {k.get('short')} \"part\" \"part\" …`), resolve each part as it is done."]
+    if what == "resolved":
+        return [f"{head} · RESOLVED by this answer{subs} (`ticket reopen {k.get('short')}` if it is not)"]
+    if what == "claimed":
+        return [f"{head} · its sender says it is resolved, and {k.get('sub_open')} sub-ticket(s) are still open here: "
+                f"resolve them (`ticket resolve {k.get('short')} --with-children`), or say what is left"]
+    return [f"{head} · {k.get('state')}{subs}"
+            + (f" (resolve it if this answer settles it: `ticket resolve {k.get('short')}`)" if k.get("state") == "open" and k.get("dir") == "out" else "")]
+
+
+def ticket_owner_open(profile: str | None) -> bool:
+    """Whether the session that handles a ticket still has an open box."""
+    if not profile:
+        return False
+    l = Local(profile)
+    return l.path("identity.json").is_file() and not (l.load("config.json", {}) or {}).get("closed_at")
+
+
+def tickets_recall(local: Local, context: str = "start") -> str | None:
+    """The open tickets a session should know about: its own (it handles them, or asked for them), and at its start
+    those of its project that no open session handles."""
+    T = tickets_module()
+    if not T or not tickets_store().path(T.FILE).is_file():
+        return None
+    reg = T.load(tickets_store())
+    rows = T.view(reg)
+    mine = T.mine(rows, local.profile)
+    names = lambda ts: ", ".join(f"{t['short']} {json.dumps(t['title'][:60], ensure_ascii=False)}" for t in ts[:5]) \
+        + (f" and {len(ts) - 5} more" if len(ts) > 5 else "")
+    if context == "done":
+        owed = [t for t in mine if t.get("owner") == local.profile]
+        if not owed:
+            return None
+        return (f"OPEN TICKETS: {len(owed)} this session handles stay open: {names(owed)}. Resolve now what is done "
+                f"(`ticket resolve <id>`); what is not stays open, and the next session of the project is told at its start.")
+    key = project_key((local.load("config.json", {}) or {}).get("work_project"))
+    loose = [t for t in rows if t.get("state") == "open" and t.get("dir") != "out" and t.get("origin") != "peer"
+             and not t.get("enclosure") and key and t.get("project") == key and not ticket_owner_open(t.get("owner"))
+             and t.get("owner") != local.profile
+             and not any(x["id"] == t.get("parent") and x.get("state") == "open" and x.get("project") == key
+                         and not ticket_owner_open(x.get("owner")) for x in rows)]
+    if not mine and not loose:
+        return None
+    out = "OPEN TICKETS:"
+    if mine:
+        owed = sum(1 for t in mine if t.get("owner") == local.profile)
+        out += f" {len(mine)} of this session ({owed} it handles, {len(mine) - owed} it asked for): {names(mine)}."
+    if loose:
+        out += (f" {len(loose)} of project {key} that no open session handles: {names(loose)} (`ticket take <id>` to "
+                f"handle one; ask the user first when it is not this session's work).")
+    return out + " `mmbox.py tickets` shows the trees; a ticket stays open until `ticket resolve <id>` (or `send --re <id> --resolve`)."
+
+
+def ticket_tell_owners(me: Me | None, reg_rows: dict, lines_by_owner: dict) -> list[str]:
+    """What the user changed in the console, said to the sessions that handle those tickets (a notice from the
+    machine box: shown to the session, never relayed). The sessions told."""
+    m = machine_me(None, active_only=False)
+    if not m or m.closed_at:
+        return []
+    peers, told = peers_load(m.local), []
+    for owner, lines in lines_by_owner.items():
+        hit = next(((pid, q) for pid, q in peers.items() if q.get("local_profile") == owner), None)
+        if not hit or not ticket_owner_open(owner) or (me and me.local.profile == owner):
+            continue
+        send_payload(m, hit[0], hit[1], m.conf.get("project") or "", "tickets changed by the user"[:200],
+                     "The user changed, in the operator console, tickets this session handles:\n"
+                     + "\n".join(f"- {ln}" for ln in lines[:40])
+                     + "\nTake it into account in your work (`mmbox.py tickets --mine` shows them).", "notice", None, False)
+        told.append(owner)
+    return told
+
+
+def ticket_send_fields(a) -> dict:
+    """`send --resolve [--with-children]` and `send --parent <ticket>`: what the message says of its ticket, checked
+    before anything leaves."""
+    T = tickets_module()
+    if not T:
+        die("this client has no tickets (mmbox_tickets.py is missing beside mmbox.py): update it")
+    reg, out = T.load(tickets_store()), {}
+    if getattr(a, "parent", None):
+        if a.kind not in TICKET_KINDS:
+            die("--parent goes with --kind task or request: the message opens a sub-ticket of that ticket")
+        try:
+            out["parent"] = T.find(reg, a.parent)["id"]
+        except T.Refused as e:
+            die(str(e))
+    if getattr(a, "with_children", False) and not getattr(a, "resolve", False):
+        die("--with-children goes with --resolve")
+    if getattr(a, "resolve", False):
+        if not a.re:
+            die("--resolve goes with --re: the answer that settles the ticket of that message")
+        t = T.of_message(reg, a.re)
+        if not t:
+            print(f"mmbox: {a.re} is in no ticket of this computer: sent as an ordinary answer, nothing to resolve", file=sys.stderr)
+            return out
+        below = [x for x in T.subtree(reg, t)[1:] if x["state"] == "open"]
+        if below and not a.with_children:
+            die(f"ticket {T.short(t['id'])} has {len(below)} open sub-ticket(s) ("
+                + ", ".join(f"{T.short(x['id'])} {json.dumps(x['title'][:50], ensure_ascii=False)}" for x in below[:6])
+                + "): resolve them first (`ticket resolve <id>`), or send this with --with-children. Nothing was sent.")
+        out["resolves"] = t["id"]
+        if a.with_children:
+            out["resolves_sub"] = True
+    return out
+
+
+def ticket_after_send(a, mid: str, extra: dict) -> None:
+    """What `send` says of the ticket its message is in."""
+    T = tickets_module()
+    if not T or not tickets_store().path(T.FILE).is_file():
+        return
+    reg = T.load(tickets_store())
+    t = T.of_message(reg, mid)
+    if not t:
+        return
+    name = f"{T.short(t['id'])} {json.dumps(t.get('title') or '', ensure_ascii=False)}"
+    if t["id"] == mid:
+        print(f"ticket {name} opened" + (f" under {T.short(t['parent'])}" if t.get("parent") else "")
+              + ": it stays open until its receiver or you resolve it (`mmbox.py tickets`)")
+    elif extra.get("resolves"):
+        print(f"ticket {name} " + ("resolved" if t["state"] == "resolved" else "NOT resolved (it has open sub-tickets)"))
+    elif t["state"] == "open" and a.kind in ("reply", "info") and T.direction(reg, t) != "out":
+        print(f"ticket {name} stays open: when an answer settles it, send it with --resolve (or `ticket resolve "
+              f"{T.short(t['id'])}`)", file=sys.stderr)
+
+
+def cmd_tickets(a, local: Local):
+    """`tickets`: the trees that have an open ticket (`--all`: the resolved ones too), each ticket with who asked,
+    who handles it and how far its sub-tickets are."""
+    T = tickets_module()
+    if not T:
+        die("this client has no tickets (mmbox_tickets.py is missing beside mmbox.py): update it")
+    reg = T.load(tickets_store())
+    rows = T.view(reg)
+    roots = {t["id"]: t for t in rows if t["depth"] == 0}
+    keep = set(roots)
+    if not a.all:
+        keep &= {t["root"] for t in rows if t.get("state") == "open"}
+    if a.mine:
+        keep &= {t["root"] for t in rows if local.profile in (t.get("owner"), t.get("asker"))}
+    if a.project:
+        keep &= {i for i, t in roots.items() if t.get("project") == project_key(a.project)}
+    if a.way:
+        keep &= {t["root"] for t in rows if t.get("dir") == a.way}
+    rows = [t for t in rows if t["root"] in keep]
+    if a.json:
+        print(json.dumps({"tickets": rows, "profile": local.profile}, ensure_ascii=False, indent=1))
+        return
+    if not rows:
+        print("no open ticket" + ("" if not (a.mine or a.project or a.way) else " for that filter")
+              + ("" if a.all else " (`tickets --all`: the resolved ones too)"))
+        return
+    opened = [t for t in rows if t.get("state") == "open"]
+    count = lambda way: sum(1 for t in opened if t["depth"] == 0 and t.get("dir") == way)
+    print(f"TICKETS: {len(opened)} open in {len(keep)} tree(s) ({count('in')} owed to another computer, {count('out')} asked "
+          f"of another computer, {count('local')} of this computer)" + (f" · {len(rows) - len(opened)} resolved shown" if len(rows) > len(opened) else ""))
+    print("\n".join(T.render(rows)))
+    print("\n`ticket show <id>`: one ticket, its note and its messages · `ticket resolve <id>` when it is done · "
+          "`ticket add --parent <id> \"part\" …` to split one")
+
+
+def cmd_ticket(a, local: Local):
+    """`ticket show|add|resolve|reopen|edit|take|remove|sync`: one ticket, or several. The other computer of a shared
+    ticket is told by the tool; with `--by-user` (the console) the session that handles it is told too."""
+    T = tickets_module()
+    if not T:
+        die("this client has no tickets (mmbox_tickets.py is missing beside mmbox.py): update it")
+    me, store, sub = load_me(local.profile), tickets_store(), a.tcmd
+    by_user = bool(getattr(a, "by_user", False))
+    by = "the user" if by_user else (me.label if me else local.profile)
+    actor = None if by_user or not me or me.role in SHARED_ROLES else local.profile
+    title_of = lambda t: f"{T.short(t['id'])} {json.dumps(t.get('title') or '', ensure_ascii=False)}"
+    if sub == "show":
+        reg = T.load(store)
+        try:
+            t = T.find(reg, a.id)
+        except T.Refused as e:
+            die(str(e))
+        rows = [r for r in T.view(reg) if r["id"] in {x["id"] for x in T.subtree(reg, t)}]
+        if a.json:
+            print(json.dumps({"ticket": next(r for r in rows if r["id"] == t["id"]), "tree": rows,
+                              "above": [x["id"] for x in T.chain(reg, t)[1:]]}, ensure_ascii=False, indent=1))
+            return
+        base = rows[0]["depth"]
+        for r in rows:
+            r["depth"] -= base
+        top = dict(rows[0])
+        print(f"TICKET {t['id']} ({top['short']}): {t.get('title')}")
+        print(f"state: {t['state']}" + (f", resolved {t.get('resolved_at')} by {t.get('resolved_by')}" if t["state"] == "resolved" else
+                                         f", reopened by {t['reopened_by']}" if t.get("reopened_by") else "")
+              + f" · opened {t.get('opened')} · {T.who(t)}" + (f" · project {t['project']}" if t.get("project") else "")
+              + (f" · shared with {top['shared_with']}" if top.get("shared_with") else " · on this computer only"))
+        above = T.chain(reg, t)[1:]
+        if above:
+            print("under: " + " < ".join(title_of(x) for x in above))
+        if t.get("note"):
+            print("note:\n" + "\n".join("  " + ln for ln in t["note"].splitlines()))
+        if t.get("msgs"):
+            print("messages: " + ", ".join(t["msgs"][-12:]) + " (`mmbox.py show <id>`)")
+        if len(rows) > 1:
+            print("sub-tickets:")
+            print("\n".join(T.render(rows[1:])))
+        return
+    tell: dict = {"changed": [], "anchors": [], "lines": {}, "out": []}
+
+    def owner_of(reg, t) -> str | None:  # the session that handles a ticket: its own, or the nearest above it
+        return next((x["owner"] for x in T.chain(reg, t) if x.get("owner") and x.get("origin") != "peer"), None)
+
+    def said(reg, t, what: str) -> None:
+        tell["out"].append(f"{what} {title_of(t)}")
+        tell["changed"].append(t["id"])
+        if by_user and (o := owner_of(reg, t)):
+            tell["lines"].setdefault(o, []).append(f"{what.lower()} {title_of(t)}"
+                                                   + (f": {t['note'][:300]}" if what in ("ADDED", "NOTE CHANGED ON") and t.get("note") else ""))
+
+    def go(reg):
+        if sub == "add":
+            par = T.find(reg, a.parent) if a.parent else None
+            if len(a.title) > 1 and a.note:
+                raise T.Refused("--note goes with one title: add the tickets, then `ticket edit <id> --note …`")
+            key = project_key(a.project) if a.project else (par or {}).get("project") or (
+                project_key((local.load("config.json", {}) or {}).get("work_project")) if actor else None)
+            for title in a.title:
+                tid = now().strftime("%Y%m%dT%H%M%SZ") + "-" + rand_b32(6)
+                ch = T.open_ticket(reg, tid, title, kind="local", asker=actor, owner=actor or (owner_of(reg, par) if par else None),
+                                   project=key, parent=par["id"] if par else None, note=a.note or "", private=a.private, by=by)
+                said(reg, ch[0], "ADDED")
+                for x in ch[1:]:
+                    said(reg, x, "REOPENED")
+            return
+        if sub == "edit":
+            t = T.find(reg, a.id)
+            note = sys.stdin.read() if a.note == "-" else a.note
+            parent = T.KEEP if a.parent is None else None if a.parent.lower() in ("none", "root", "-") else T.find(reg, a.parent)
+            before = (t.get("title"), t.get("note"), t.get("parent"))
+            ch = T.edit(reg, t, title=a.title, note=note, parent=parent, by=by)
+            if not ch:
+                tell["out"].append(f"UNCHANGED {title_of(t)}")
+                return
+            said(reg, t, "RENAMED" if before[0] != t.get("title") else "MOVED" if before[2] != t.get("parent") else "NOTE CHANGED ON")
+            for x in ch[1:]:
+                said(reg, x, "REOPENED")
+            return
+        for key in a.ids:
+            t = T.find(reg, key)
+            if sub == "resolve":
+                ch = T.resolve(reg, t, by, with_children=a.with_children, note=a.note)
+                if not ch:
+                    tell["out"].append(f"ALREADY RESOLVED {title_of(t)}")
+                for x in ch:
+                    said(reg, x, "RESOLVED")
+            elif sub == "reopen":
+                ch = T.reopen(reg, t, by)
+                if not ch:
+                    tell["out"].append(f"ALREADY OPEN {title_of(t)}")
+                for x in ch:
+                    said(reg, x, "REOPENED")
+            elif sub == "take":
+                if not actor:
+                    raise T.Refused("a ticket is taken by a session: run it with the session's profile")
+                if T.take(reg, t, actor):
+                    tell["out"].append(f"TAKEN {title_of(t)}: {actor} handles it from now on")
+                else:
+                    tell["out"].append(f"ALREADY YOURS {title_of(t)}")
+            elif sub == "remove":
+                if by_user and (o := owner_of(reg, t)):
+                    tell["lines"].setdefault(o, []).append(f"removed {title_of(t)}")
+                gone, anchors = T.remove(reg, t, force=a.force)
+                tell["anchors"] += anchors
+                tell["out"].append(f"REMOVED {title_of(t)}" + (f" and {len(gone) - 1} sub-ticket(s)" if len(gone) > 1 else "")
+                                   + (" (the other computer of this ticket keeps its own record of it)" if t.get("peer") else ""))
+            elif sub == "sync":
+                tell["changed"].append(t["id"])
+                tell["out"].append(f"TOLD AGAIN {title_of(t)}")
+    try:
+        T.change(store, go)
+    except T.Refused as e:
+        die(str(e))
+    print("\n".join(tell["out"]))
+    told = ticket_safely(tickets_tell, me, tell["changed"], tell["anchors"]) or []
+    if told:
+        print("told: " + ", ".join(dict.fromkeys(told)) + " (the other computer of the ticket)")
+    elif sub == "sync":
+        print("nobody to tell: no ticket there is shared with a computer whose client reads tickets")
+    if tell["lines"] and (sessions := ticket_safely(ticket_tell_owners, me, {}, tell["lines"])):
+        print("told: " + ", ".join(sessions) + " (the session that handles it)")
+
+
 def cmd_send(a, local: Local):
     me = Me(local)
     if a.peer in ("@here", "@all"):  # a broadcast: the ephemeral channels, not a box
@@ -8081,10 +8700,13 @@ def cmd_send(a, local: Local):
             print(f"mmbox: {peer['alias']}'s client does not say it reads attachments "
                   f"({'its capabilities are not known yet' if not peer.get('caps') else 'an older version'}): sent anyway, "
                   f"it shows the body only until it updates", file=sys.stderr)
+    if getattr(a, "resolve", False) or getattr(a, "parent", None) or getattr(a, "with_children", False):
+        extra = {**(extra or {}), **ticket_send_fields(a)}
     mid = send_payload(me, pid, peer, project, a.subject, body, a.kind, a.re, a.reply_expected, extra=extra)
     print(f"{'QUEUED (sent again automatically)' if mid in QUEUED else 'sent'} {mid} to {peer['alias']} ({peer['user']}, {peer['label']})"
           + (f" from the machine box {me.label}, answered by {extra['via_session']['label']}" if (extra or {}).get("via_session") else "")
           + (f" with {len(extra['attachments'])} attachment(s)" if (extra or {}).get("attachments") else ""))
+    ticket_safely(ticket_after_send, a, mid, extra or {})
 
 
 def cmd_giveback(a, local: Local):
@@ -9070,10 +9692,74 @@ def cmd_prune(a, local: Local):
           f"messages after {RECEIPT_TTL_S / 86400:g} days, ended pairings, alerts after {ALERT_KEEP_S / 86400:g} days)")
 
 
+def selftest_tickets() -> None:
+    """The tickets' rules, on two registries standing for two computers: a tree, its resolution, what one tells the
+    other, and what a peer may not touch."""
+    T = tickets_module()
+    if not T:
+        return
+    import contextlib
+    import tempfile
+
+    class Box:  # what the registry needs of a Local
+        def __init__(self, d):
+            self.d = Path(d)
+
+        def path(self, n):
+            return self.d / n
+
+        def locked(self):
+            return contextlib.nullcontext()
+
+        def save(self, n, v):
+            (self.d / n).write_text(json.dumps(v), encoding="utf-8")
+    with tempfile.TemporaryDirectory() as da, tempfile.TemporaryDirectory() as db:
+        a, b, root = Box(da), Box(db), "20260101T000000Z-aaaaa1"
+        T.change(a, lambda r: T.open_ticket(r, root, "spec", asker="sa", peer="boxb", peer_name="b"))
+        T.change(b, lambda r: T.open_ticket(r, root, "spec", owner="sb", peer="boxa", peer_name="a"))
+        T.change(b, lambda r: [T.open_ticket(r, f"20260101T00000{i}Z-bbbbb{i}", f"part {i}", kind="local", owner="sb",
+                                             parent=root, private=i == 2) for i in range(3)])
+        tell = lambda src, dst, by: T.change(dst, lambda r: T.apply_wire(r, T.tree_wire(T.load(src), T.load(src)["tickets"][root]), by))
+        _, ch, back = tell(b, a, "b")
+        assert [c["what"] for c in ch] == ["added", "added"] and not back, "sub-tickets told, the private one kept"
+        assert T.direction(T.load(a), T.find(T.load(a), "#bbbbb0")) == "out"
+        T.change(a, lambda r: T.resolve(r, T.find(r, "#bbbbb0"), "the user"))
+        assert [c["what"] for c in tell(a, b, "a")[1]] == ["resolved"]
+        try:
+            T.change(b, lambda r: T.resolve(r, T.find(r, root), "sb"))
+            raise AssertionError("a ticket with open sub-tickets was resolved")
+        except T.Refused:
+            pass
+        T.change(b, lambda r: T.resolve(r, T.find(r, root), "sb", with_children=True))
+        assert {c["id"][-6:] for c in tell(b, a, "b")[1]} == {"aaaaa1", "bbbbb1"}
+        assert all(t["state"] == "resolved" for t in T.load(a)["tickets"].values())
+        T.change(a, lambda r: T.open_ticket(r, "20260101T000009Z-ccccc1", "one more", kind="local", parent=root))
+        assert T.load(a)["tickets"][root]["state"] == "open", "a new part reopens what is above it"
+        assert [c["what"] for c in tell(a, b, "a")[1]] == ["reopened", "added"]
+        other = "20260101T000010Z-ddddd1"
+        T.change(b, lambda r: T.open_ticket(r, other, "another tree", kind="local", owner="sb"))
+        evil = {"anchor": root, "gone": {other: time.time() + 60},
+                "tree": [{"id": other, "parent": root, "title": "taken", "state": "resolved", "updated": time.time() + 60}]}
+        assert T.change(b, lambda r: T.apply_wire(r, evil, "a"))[1] == [], "a peer only touches the tree it shares"
+        assert T.load(b)["tickets"][other]["title"] == "another tree"
+        gone, anchors = T.change(b, lambda r: T.remove(r, T.find(r, "#bbbbb1")))
+        assert anchors == [root] and [c["what"] for c in tell(b, a, "b")[1]] == ["removed"]
+        for move in (lambda r: T.edit(r, T.find(r, root), parent=T.find(r, "#ccccc1")),
+                     lambda r: T.edit(r, T.find(r, "#ccccc1"), parent=None)):
+            try:
+                T.change(b, move)
+                raise AssertionError("a move that breaks the tree, or takes a shared ticket out of it, went through")
+            except T.Refused:
+                pass
+        assert [t["short"] for t in T.mine(T.view(T.load(b)), "sb")] == ["#ddddd1", "#aaaaa1"], "the newest tree first"
+        assert [t["title"] for t in T.view(T.load(b)) if t["depth"] == 1] == ["part 0", "part 2", "one more"], "as they were made"
+
+
 def cmd_selftest(a, local: Local):
     """Offline: two identities, a pairing (right and wrong code) and a message, no store involved."""
     selftest()
-    print("selftest ok: SPAKE2 (right and wrong code), X25519 + ChaCha20-Poly1305, Ed25519; people and scopes")
+    selftest_tickets()
+    print("selftest ok: SPAKE2 (right and wrong code), X25519 + ChaCha20-Poly1305, Ed25519; people and scopes; tickets")
     if (A := account_module()) is not None:
         print("selftest ok: " + A.selftest())
 
@@ -10023,6 +10709,11 @@ def main():
     x.add_argument("--activity", help="what this session is doing now (two or three sentences), updated before sending")
     x.add_argument("--anyway", action="store_true", help="send even what the peer's computer said it does not take from "
                                                          "this one (it refuses it there, unread)")
+    x.add_argument("--resolve", action="store_true", help="with --re: this answer settles the ticket of that message "
+                                                          "(resolved here and on the other computer)")
+    x.add_argument("--with-children", action="store_true", help="with --resolve: its open sub-tickets are resolved with it")
+    x.add_argument("--parent", metavar="TICKET", help="with --kind task or request: the ticket this message is a part "
+                                                      "of (it opens a sub-ticket of it)")
     x.add_argument("--for", dest="for_box", metavar="PROJECT|machine",
                    help="which project of the peer's computer the message is for, when it reaches the machine box "
                         "(default: this session's own project); `machine`: the computer itself, any session takes it")
@@ -10236,6 +10927,53 @@ def main():
     x.add_argument("id")
     x.add_argument("--json", dest="json_record", required=True, metavar="JSON|-", help="the record, or - for standard input")
     x.add_argument("--open", action="store_true", help="yes: the machines this record drops then reach every project")
+    x = sub("tickets", cmd_tickets, "the tickets of this computer, as trees: what was asked (a task, a request) and is "
+                                    "not resolved yet, with its sub-tickets")
+    x.add_argument("--all", action="store_true", help="the trees wholly resolved too")
+    x.add_argument("--mine", action="store_true", help="only the trees this session handles or asked for")
+    x.add_argument("--asked", dest="way", action="store_const", const="out", help="only what was asked of another computer")
+    x.add_argument("--owed", dest="way", action="store_const", const="in", help="only what another computer asked")
+    x.add_argument("--project", help="only the trees of one project")
+    x.add_argument("--json", action="store_true")
+    tk = sp.add_parser("ticket", help="one ticket: show it, add one (a sub-ticket, or a ticket of your own), resolve, "
+                                      "reopen, edit, take, remove")
+    tk.set_defaults(fn=cmd_ticket, way=None)
+    tks = tk.add_subparsers(dest="tcmd", required=True)
+    user = lambda x: x.add_argument("--by-user", action="store_true", help="the user did it (the operator console): the "
+                                                                          "session that handles the ticket is told")
+    x = tks.add_parser("show", help="one ticket: its state, its note, its messages, its sub-tickets")
+    x.add_argument("id", help="a ticket id, its end (#k3j2la), or the id of a message in it")
+    x.add_argument("--json", action="store_true")
+    x = tks.add_parser("add", help="new tickets: sub-tickets of --parent (a specification split into its parts), or "
+                                   "tickets of your own")
+    x.add_argument("title", nargs="+", help="one title per ticket")
+    x.add_argument("--parent", metavar="TICKET", help="the ticket they are parts of")
+    x.add_argument("--note", help="what it covers, how to tell it is done (with one title)")
+    x.add_argument("--private", action="store_true", help="never told to the other computer of the ticket above it")
+    x.add_argument("--project", help="the project of a ticket without parent (default: this session's)")
+    user(x)
+    x = tks.add_parser("resolve", help="done: resolved, here and on the other computer of the ticket")
+    x.add_argument("ids", nargs="+", metavar="TICKET")
+    x.add_argument("--with-children", action="store_true", help="its open sub-tickets are resolved with it")
+    x.add_argument("--note", help="how it ended, added to its note")
+    user(x)
+    x = tks.add_parser("reopen", help="not done after all: open again, with the tickets above it")
+    x.add_argument("ids", nargs="+", metavar="TICKET")
+    user(x)
+    x = tks.add_parser("edit", help="another title, another note, another place in the tree")
+    x.add_argument("id", metavar="TICKET")
+    x.add_argument("--title")
+    x.add_argument("--note", help="the new note ('' removes it, - reads standard input)")
+    x.add_argument("--parent", metavar="TICKET|none", help="move it under that ticket; none: a ticket on its own")
+    user(x)
+    x = tks.add_parser("take", help="this session handles it from now on (the one that did closed its box)")
+    x.add_argument("ids", nargs="+", metavar="TICKET")
+    x = tks.add_parser("remove", help="forget a ticket and its sub-tickets (a resolved one; --force for an open one)")
+    x.add_argument("ids", nargs="+", metavar="TICKET")
+    x.add_argument("--force", action="store_true", help="although it is open: removing is not resolving")
+    user(x)
+    x = tks.add_parser("sync", help="tell the other computer of a shared ticket its whole tree again")
+    x.add_argument("ids", nargs="+", metavar="TICKET")
     cl = sp.add_parser("collector", help="annotations for a service's collector (its operator's console): status, "
                                          "enable, disable")
     cls_ = cl.add_subparsers(dest="colcmd", required=True)

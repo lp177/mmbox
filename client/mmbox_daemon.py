@@ -1276,15 +1276,17 @@ def confined_prompt(job: dict, pid: str, rec: dict, pl: dict, resumed: bool, fil
     return "\n\n".join(out)
 
 
-def confined_reply(job: dict, subject: str, body: str, kind: str = "reply") -> str | None:
-    """A word to the machine that asked, from the box its request waited in; what it answers goes on in the enclosure."""
+def confined_reply(job: dict, subject: str, body: str, kind: str = "reply", resolves: bool = False) -> str | None:
+    """A word to the machine that asked, from the box its request waited in; what it answers goes on in the enclosure.
+    `resolves`: the answer that settles the request's ticket (the enclosure's agent is done, or the user declined)."""
     y = M.load_me(str(job.get("box") or ""))
     peer = M.peers_load(y.local).get(job.get("peer")) if y else None
     if not y or not peer or peer.get("revoked_at"):
         log("error", f"confined {job.get('id')}: its sender is no longer a peer of {job.get('box')}: nothing sent back")
         return None
     try:
-        mid = M.send_payload(y, job["peer"], peer, y.conf.get("project") or "", subject[:200], body, kind, job["id"], False)
+        mid = M.send_payload(y, job["peer"], peer, y.conf.get("project") or "", subject[:200], body, kind, job["id"], False,
+                             extra={"resolves": job["id"]} if resolves and hasattr(M, "ticket_on_send") else None)
     except SystemExit as e:
         log("error", f"confined {job.get('id')}: the answer could not be sent: {e}")
         return None
@@ -1358,7 +1360,7 @@ def confined_run(jid: str) -> None:
     foot = (f"\n\n— answered on {HOST} in the enclosure for {name}'s requests"
             + (f", project {key}" if key else "") + ". To go on with it, answer this message (`--re`).")
     if res["ok"] and res["text"].strip():
-        mid = confined_reply(job, f"Re: {subj}", res["text"].strip() + foot)
+        mid = confined_reply(job, f"Re: {subj}", res["text"].strip() + foot, resolves=True)
         confined_update(lambda st: st["threads"].__setitem__(tkey, {"sid": res["session_id"], "at": time.time(),
                                                                     "model": rec["confine"]["model"]}))
         confined_job(jid, state="done", ended=time.time(), took_s=took, reply=mid)
@@ -1420,6 +1422,9 @@ def confined_scan(fresh: list) -> None:
                 continue
             confined_job(job["id"], payload=p)  # its files are in the box's attachments folder now: their paths
             name = who[1]["name"] or who[0]
+            if hasattr(M, "ticket_on_receive"):  # a ticket as any task: its enclosure handles it, its answer resolves it
+                M.ticket_safely(M.ticket_on_receive, y, {"id": w["msg_id"], "payload": p, "status": "execute", "peer_id": w["pid"],
+                                                         "peer": w["peer"].get("alias")}, None, ypeers, None, who[0])
             if job["state"] == "asking":
                 ask_operator(f"{name} (person `{who[0]}`) asks, for {('project ' + key) if key else 'this computer'}: "
                              f"\"{job['subject']}\" ({job['id']}). "
@@ -1459,7 +1464,7 @@ def confined_orders() -> None:
             log("daemon", f"confined {job['id']}: the operator has it run")
         elif o.get("do") == "drop" and job["state"] in ("asking", "blocked"):
             confined_reply(job, f"Re: {job.get('subject', '')}",
-                           f"Your request {job['id']} was declined by the user of {HOST}: it was not done.")
+                           f"Your request {job['id']} was declined by the user of {HOST}: it was not done.", resolves=True)
             confined_job(job["id"], state="dropped", ended=time.time(), note="declined by the operator")
             log("daemon", f"confined {job['id']}: declined by the operator; its sender is told")
 

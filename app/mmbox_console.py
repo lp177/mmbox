@@ -1872,6 +1872,7 @@ class State:
         self.known_q: set | None = None  # the questions seen at the last tick (None: not yet: no sound at the opening)
         self.rights: dict[str, dict] = {}
         self.people: dict = {"supported": False, "persons": [], "projects": {}, "machines": []}
+        self.tickets: dict = {"supported": False, "rows": []}
         self.delivery: dict[str, dict] = {}  # message id -> {"st": consumed|taken|waiting|unknown, "at": when asked}
         # reading aloud: settings in state.json ("tts"), API keys in the keyring, audio made on demand (mmbox_tts.py)
         self.tts = mmbox_tts.Tts(op.home, console_data(), KeyStore(op.home, "tts-keys"),
@@ -3314,6 +3315,10 @@ class State:
             except (SystemExit, OSError, ValueError, KeyError, TypeError):
                 errors.append("people of this computer unreadable")
         self.people = people
+        try:
+            self.tickets = tickets_state()
+        except (SystemExit, OSError, ValueError, KeyError, TypeError):
+            errors.append("tickets of this computer unreadable")
 
 
         # the tables of active boxes
@@ -3917,7 +3922,7 @@ class State:
                 "activity": activity[-3000:], "days": self.days, "errors": errors,
                 "tuning": self.tuning(), "startup": self.startup,
                 "local_rights": self.rights.get("local"), "service_rights": self.rights.get("networks") or {},
-                "other_project_rights": self.rights.get("other_projects"), "people": self.people,
+                "other_project_rights": self.rights.get("other_projects"), "people": self.people, "tickets": self.tickets,
                 "questions": {"pending": self.questions.pending(), "recent": self.questions.recent(),
                               "decisions": dict(self.questions.decisions)},
                 "notify": self.notify_settings(), "sounds": SOUNDS,
@@ -3996,6 +4001,31 @@ def confine_state() -> dict:
                             "open": waits,
                             "body": str((j.get("payload") or {}).get("body") or "")[:4000] if j.get("state") == "asking" else None})
     return out
+
+
+TICKET_ROW = ("id", "short", "parent", "root", "depth", "title", "note", "state", "kind", "dir", "asker", "owner", "peer",
+              "peer_name", "project", "opened", "updated", "resolved_at", "resolved_by", "reopened_by", "origin", "private",
+              "enclosure", "shared_with", "kids", "sub", "sub_open", "msgs", "made_by")
+
+
+def tickets_state() -> dict:
+    """The tickets of this computer (client/mmbox_tickets.py): every tree, parents before children, as the Tickets tab
+    draws them; and for each, whether the session that handles it still has an open box (it can be told)."""
+    T = M.tickets_module() if hasattr(M, "tickets_module") else None
+    if not T:
+        return {"supported": False, "rows": []}
+    reg = T.load(M.tickets_store())
+    alive: dict = {}
+
+    def is_open(profile):
+        if profile not in alive:
+            alive[profile] = bool(M.ticket_owner_open(profile))
+        return alive[profile]
+    rows = [{**{k: t.get(k) for k in TICKET_ROW}, "owner_open": is_open(t["owner"]) if t.get("owner") else None}
+            for t in T.view(reg)]
+    return {"supported": True, "rows": rows, "keep_days": round(T.KEEP_S / 86400),
+            "limits": {"title": T.TITLE_MAX, "note": T.NOTE_MAX, "depth": T.MAX_DEPTH},
+            "projects": sorted(M.known_projects()) if hasattr(M, "known_projects") else []}
 
 
 def run_client(args: list[str], stdin: str | None = None, timeout: float = 120) -> dict:
@@ -4247,6 +4277,39 @@ def act(state: State, body: dict) -> dict:
         if body.get("project"):
             args += ["--project", str(body["project"])[:80]]
         return run_client(args, timeout=300 if a == "person_check" else 60)
+    if a in ("ticket_add", "ticket_edit", "ticket_resolve", "ticket_reopen", "ticket_remove"):
+        # the user's own hand on a ticket: through the client, which tells the other computer and the session that handles it
+        tid, ok_id = s("id"), re.compile(r"[0-9A-Za-z][0-9A-Za-z_.-]{5,63}")
+        args = ["--profile", M.MACHINE_PROFILE, "ticket", a[7:], "--by-user"]
+        if a == "ticket_add":
+            title, parent = " ".join(str(body.get("title") or "").split())[:200], s("parent")
+            if not title or (parent and not ok_id.fullmatch(parent)):
+                return {"ok": False, "err": "a ticket needs a title" if not title else "the ticket it goes under: its id"}
+            args += (["--parent", parent] if parent else []) + (["--private"] if body.get("private") is True else [])
+            if str(body.get("note") or "").strip():
+                args.append("--note=" + str(body["note"])[:4000])
+            if not parent and s("project"):
+                args.append("--project=" + s("project")[:80])
+            args += ["--", title]
+        elif not ok_id.fullmatch(tid):
+            return {"ok": False, "err": "a ticket's id"}
+        elif a == "ticket_edit":
+            if isinstance(body.get("title"), str):
+                args.append("--title=" + " ".join(body["title"].split())[:200])
+            if isinstance(body.get("note"), str):
+                args.append("--note=" + body["note"][:4000])
+            if "parent" in body:
+                parent = str(body.get("parent") or "none")
+                if parent != "none" and not ok_id.fullmatch(parent):
+                    return {"ok": False, "err": "the ticket it goes under: its id"}
+                args.append("--parent=" + parent)
+            args += ["--", tid]
+        else:
+            args += (["--with-children"] if a == "ticket_resolve" and body.get("with_children") is True else []) \
+                + (["--force"] if a == "ticket_remove" and body.get("force") is True else []) + ["--", tid]
+        r = run_client(args, timeout=60)
+        threading.Thread(target=state.refresh, daemon=True).start()
+        return r
     if a in ("confined_run", "confined_drop"):  # the operator's word on a confined person's request that waits
         jid = s("id")
         if not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", jid):

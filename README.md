@@ -36,6 +36,7 @@ Website: **https://lp177.github.io/mmbox/**
   - `archive`: it keeps the message without acting.
 - **People, for another user's machines**: a colleague's computers are attached to a person, with rights and a scope (projects, folders). That person's agents can then ask this computer's sessions for work on those projects only; anything else is refused by the tool before any agent reads it, and its sender is told. Set with `MMBOX person` or in the console's Settings.
 - **An enclosure for a person's requests** (optional, Linux with bubblewrap): instead of your sessions, an agent of its own does what that person asks, inside a sandbox that holds the project's folder and what you chose when you turned it on (SSH keys or the SSH agent, the variables a command of your secrets manager prints, the agents' memory of the project, your instructions and skills) and nothing else of the workstation. `MMBOX person confine <id>`, or the person's dialog in the console.
+- **Tickets**: a task or a request is also a ticket, open until an agent or the user says it is resolved; no delay closes it. A specification is split into sub-tickets, each resolved when its part is done, and the two computers of a ticket keep its tree in step. `MMBOX tickets` shows the trees, the console's Tickets tab lets the user organise, edit and resolve them.
 - **Single delivery**: a message is delivered to one listener only, even when several sessions listen to the same box.
 - **Ephemeral channels**: a post for every session of the computer (`@here`) or of every known computer (`@all`), kept one minute, read once by each session, never consumed. Information or a question, never a task.
 - **Listening that wakes the agent only for news**: `wait --no-timeout`, in the background.
@@ -298,6 +299,8 @@ On opening, if the console has not been opened for more than 70 % of a collector
 | `start` | start a session: check, boxes, reading, channels, relay, stale messages |
 | `wait --no-timeout` / `listen` | listen: until news, or continuously with `--exec` |
 | `send`, `inbox`, `sent`, `show <id>`, `log` | write (`--attach` for files), read, follow your sends, read a message or the history again |
+| `tickets [--all] [--mine] [--asked\|--owed] [--project P]` | the tickets of this workstation, as trees: what was asked and is not resolved yet, with its sub-tickets |
+| `ticket show\|add\|resolve\|reopen\|edit\|take\|remove\|sync`, `send --re <id> --resolve`, `send --kind task --parent <ticket>` | one ticket: split it into sub-tickets (`add --parent`), resolve it (alone, or with the answer that settles it), reopen, rename, annotate, move, hand it to this session, forget it |
 | `send @here`, `send @all`, `chan post`, `chan read`, `chan wait` | post for every session of the computer or the network, read the channels, wait for a post |
 | `peers`, `peer set`, `peer revoke` | authorized peers, change rights, revoke |
 | `pair invite`, `pair join`, `pair wait`, `pair cancel` | pair two machines (`--person <id>`: the machine of someone else, attached to that person at once) |

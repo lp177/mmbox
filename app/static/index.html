@@ -24,6 +24,7 @@
     <h1 class="brand"><img class="logo" src="/icon-small.svg" alt="" width="28" height="28">mmbox</h1>
     <nav class="tabs" role="tablist" aria-label="Views">
       <button class="tab ripple" role="tab" id="tab-messages" aria-controls="view-messages" aria-selected="true">Messages</button>
+      <button class="tab ripple" role="tab" id="tab-tickets" aria-controls="view-tickets" aria-selected="false" tabindex="-1">Tickets<span id="tk-count" class="tab-count" hidden></span></button>
       <button class="tab ripple" role="tab" id="tab-boxes" aria-controls="view-boxes" aria-selected="false" tabindex="-1">Boxes</button>
       <button class="tab ripple" role="tab" id="tab-servers" aria-controls="view-servers" aria-selected="false" tabindex="-1">Servers</button>
       <button class="tab ripple" role="tab" id="tab-activity" aria-controls="view-activity" aria-selected="false" tabindex="-1">Activity</button>
@@ -286,6 +287,62 @@
         <button id="server-add" class="btn filled ripple" type="button">Add a service</button>
       </div>
       <div id="servers" class="cards"></div>
+    </section>
+
+    <!-- Tickets: what was asked and is not resolved yet, as trees -->
+    <section id="view-tickets" class="view view-tickets" role="tabpanel" aria-labelledby="tab-tickets" hidden>
+      <aside class="pane tree-pane tk-pane" aria-label="Tickets, by project">
+        <div class="pane-head">
+          <h2>Tickets</h2>
+          <button id="tk-new" class="btn small filled ripple" type="button">New ticket</button>
+        </div>
+        <fieldset class="segmented tk-show" aria-label="Which tickets are listed">
+          <label><input type="radio" name="tk-show" value="open" checked> <span>Open</span></label>
+          <label><input type="radio" name="tk-show" value="all"> <span>All</span></label>
+        </fieldset>
+        <div class="field small">
+          <input id="tk-filter" type="search" placeholder=" " autocomplete="off">
+          <label for="tk-filter">Filter the tickets</label>
+        </div>
+        <p id="tk-summary" class="help tk-summary" role="status"></p>
+        <ul id="tk-tree" class="tree tk-tree" role="tree" aria-label="Tickets, by project"></ul>
+      </aside>
+      <section class="pane tk-detail" aria-label="The selected ticket">
+        <div id="tk-empty" class="tk-empty">
+          <p class="empty" id="tk-empty-text">Select a ticket.</p>
+          <p class="help" id="tk-empty-help">A task or a request sent through mmbox is a ticket: it stays open until an agent or you say it is resolved. A specification is split into sub-tickets, each resolved when its part is done.</p>
+        </div>
+        <form id="tk-form" class="tk-form" hidden novalidate>
+          <nav id="tk-path" class="tk-path" aria-label="Where this ticket is"></nav>
+          <div class="tk-head">
+            <span id="tk-state" class="chip"></span>
+            <span id="tk-id" class="mono dim"></span>
+            <span class="grow"></span>
+            <button type="button" id="tk-resolve" class="btn filled ripple">Resolve</button>
+            <button type="button" id="tk-reopen" class="btn ripple">Reopen</button>
+            <button type="button" id="tk-add" class="btn ripple">Add a sub-ticket</button>
+            <button type="button" id="tk-move" class="btn ripple" aria-haspopup="dialog">Move…</button>
+            <button type="button" id="tk-remove" class="btn danger ripple">Remove</button>
+          </div>
+          <div class="field"><input id="tk-title" required maxlength="200" placeholder=" " autocomplete="off"><label for="tk-title">Title</label></div>
+          <div class="field"><textarea id="tk-note" rows="5" maxlength="4000" placeholder=" " aria-describedby="tk-note-help"></textarea><label for="tk-note">Note</label></div>
+          <p class="help" id="tk-note-help">What it covers, how to tell it is done. The session that handles the ticket is told what you change here.</p>
+          <div class="tk-save">
+            <button type="submit" id="tk-save" class="btn filled ripple" disabled>Save</button>
+            <button type="button" id="tk-revert" class="btn ripple" disabled>Undo my changes</button>
+            <span id="tk-error" class="error" role="alert"></span>
+          </div>
+          <dl id="tk-facts" class="tk-facts"></dl>
+          <h3 class="card-sub" id="tk-kids-title">Sub-tickets</h3>
+          <div id="tk-bar" class="tk-bar" role="progressbar" aria-labelledby="tk-kids-title" aria-valuemin="0"><span></span></div>
+          <ul id="tk-kids" class="tk-kids" aria-labelledby="tk-kids-title"></ul>
+          <div class="tk-quick">
+            <div class="field small grow"><input id="tk-quick" maxlength="200" placeholder=" " autocomplete="off" aria-describedby="tk-quick-help"><label for="tk-quick">A new sub-ticket</label></div>
+            <button type="button" id="tk-quick-add" class="btn ripple">Add</button>
+          </div>
+          <p class="help" id="tk-quick-help">Enter adds it. “Add a sub-ticket” above also takes a note.</p>
+        </form>
+      </section>
     </section>
 
     <!-- Activity -->
@@ -777,6 +834,38 @@
   </dialog>
 
   <!-- Confirmation -->
+  <dialog id="tk-dialog" aria-labelledby="tk-dialog-title" closedby="any">
+    <form id="tk-dialog-form" method="dialog" class="dialog-body">
+      <h2 id="tk-dialog-title">New ticket</h2>
+      <p class="help" id="tk-dialog-where"></p>
+      <div class="field"><input id="tkd-title" required maxlength="200" placeholder=" " autocomplete="off"><label for="tkd-title">Title</label></div>
+      <div class="field"><textarea id="tkd-note" rows="4" maxlength="4000" placeholder=" "></textarea><label for="tkd-note">Note (what it covers, how to tell it is done)</label></div>
+      <div class="field select" id="tkd-project-field">
+        <select id="tkd-project"></select><label for="tkd-project">Project</label>
+      </div>
+      <label class="switch-row" id="tkd-private-row"><input type="checkbox" role="switch" id="tkd-private" class="switch" aria-describedby="tkd-private-help"> <span>Keep it on this computer</span></label>
+      <p class="help" id="tkd-private-help"></p>
+      <p id="tkd-error" class="error" role="alert"></p>
+      <div class="actions">
+        <button class="btn ripple" value="cancel" type="submit" formnovalidate>Cancel</button>
+        <button class="btn filled ripple" value="ok" type="submit" id="tkd-ok">Add</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="tk-move-dialog" aria-labelledby="tk-move-title" aria-describedby="tk-move-text" closedby="any">
+    <form id="tk-move-form" method="dialog" class="dialog-body">
+      <h2 id="tk-move-title">Move the ticket</h2>
+      <p id="tk-move-text" class="help"></p>
+      <div class="field select"><select id="tkm-parent" size="1"></select><label for="tkm-parent">Under</label></div>
+      <p id="tkm-error" class="error" role="alert"></p>
+      <div class="actions">
+        <button class="btn ripple" value="cancel" type="submit">Cancel</button>
+        <button class="btn filled ripple" value="ok" type="submit" id="tkm-ok">Move</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-text">
     <form method="dialog" class="dialog-body">
       <h2 id="confirm-title">Confirm</h2>
