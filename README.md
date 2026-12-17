@@ -122,7 +122,7 @@ The command:
 1. checks the connection: the cryptography, the service, the clock skew;
 2. creates the **machine box** (once per computer) and the **session box**;
 3. reads the session box, then the machine box, then the channels (`CHANNELS` line);
-4. lists last the messages older than 24 h, which you choose to process or purge.
+4. lists last the messages older than 24 h that ask for something or answer, which you choose to process or purge (the tool's own leftovers and plain information of that age are put away by the tool itself).
 
 Its last line, `NEXT`, gives the listening command to start in the background (see [Listening with no hand-off](#listening-with-no-hand-off)).
 
@@ -340,7 +340,7 @@ On opening, if the console has not been opened for more than 70 % of a collector
 | 30 min | timeout of `wait` without `--no-timeout`; limit of `wait --no-timeout` when there is no agent process to follow |
 | 1 h | an unused session has its box closed |
 | 2 h | a box without any request leaves its service's table of active boxes (`MMBOX_BOX_TTL_S`) |
-| 24 h (`tune --expire-hours`) | beyond this, a message is no longer delivered by itself: the user decides |
+| 24 h (`tune --expire-hours`) | beyond this, a message is no longer delivered by itself: the user decides for what asks for something or answers; the tool's own messages are recorded, and plain information is archived unread (`inbox --all` shows it) |
 | 7 days | default retention of a collector's log (`MMBOX_COLLECTOR_DAYS`, then adjustable from the console) |
 | 3 days | an unprocessed message is reported by the weekly reminder (at most one notice every 3 days) |
 | 7 days | the sender stops waiting for a message never read and gets an alert; a closed box is deleted |

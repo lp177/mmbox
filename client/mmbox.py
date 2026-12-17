@@ -114,7 +114,7 @@ SLOW_RTT_MS = float(os.environ.get("MMBOX_SLOW_RTT_MS", "300"))  # a service thi
 START_SYNC_S = 20.0  # `start` waits this long at most for the other open sessions' links (the rest goes on meanwhile)
 # One request to a service, long polls aside: `start` lowers it (a slow VPN must not hold a session without listener)
 CALL_TIMEOUT = [float(os.environ.get("MMBOX_CALL_TIMEOUT_S", "40"))]
-SILENT = ("pinged", "pong", "link", "transport", "retired", "introduced", "granted", "refused", "confined")  # bookkeeping done by the tool itself: never
+SILENT = ("pinged", "pong", "link", "transport", "retired", "introduced", "granted", "refused", "confined", "lapsed")  # bookkeeping done by the tool itself: never
 # wakes the agent (an introduced session is trusted by the tool on its own: the agent would only read "nothing to do")
 TOOL_KINDS = ("ping", "pong", "notice", "forward", "transport", "retire", "link", "introduce", "grant")  # never relayed
 # Boxes that never close: the machine box (every session of the computer) and the project boxes (every session of one
@@ -2696,7 +2696,26 @@ RECEIPT_TTL_S = max(float(os.environ.get("MMBOX_RECEIPT_DAYS", "7")) * 86400, EX
 ALERT_KEEP_S = float(os.environ.get("MMBOX_ALERT_DAYS", "30")) * 86400
 TIDY_EVERY_S = 600
 FINAL = ("execute", "ask", "archived", "rejected", "expired", "interrupted", "done", "tombstone", "consumed", "introduced",
-         "pinged", "pong", "notice", "forwarded", "purged", "relayed", "answer", "refused", "granted", "confined")
+         "pinged", "pong", "notice", "forwarded", "purged", "relayed", "answer", "refused", "granted", "confined", "lapsed")
+# A message nobody took before it expired (EXPIRE_S). What asks for something, or answers, is the backlog: the user
+# decides. The rest is disposable, and the tool sees to it by itself:
+STALE_APPLY = ("introduce", "transport", "retire", "grant")  # the tool's own bookkeeping: a state that still holds, recorded
+STALE_LAPSE = ("ping", "pong", "link", "notice", "ack", "info")  # a moment's signal, or information: archived unread
+
+
+def stale_nature(p: dict) -> str:
+    """What becomes of an expired message: "apply" (bookkeeping of the tool, recorded whatever its age), "lapse"
+    (worth nothing any more, or information that asked for nothing: archived unread, status `lapsed`, shown to no
+    agent), "keep" (a task, a request, a reply, a revocation, the user's answer: the backlog)."""
+    kind = p.get("kind")
+    if kind == "forward":  # relayed between boxes of this computer: what it carries decides
+        orig = (p.get("forwarded") or {}).get("original") if isinstance(p.get("forwarded"), dict) else None
+        p = orig if isinstance(orig, dict) else {}
+        kind = p.get("kind")
+        return "lapse" if kind in STALE_LAPSE and not p.get("reply_expected") else "keep"
+    if kind in STALE_APPLY:
+        return "apply"
+    return "lapse" if kind in STALE_LAPSE and not p.get("reply_expected") else "keep"
 
 
 def apply_retire(q: dict, p: dict) -> None:
@@ -2915,8 +2934,9 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
         return confined_request(who[1], p, net or rights_of(peers, peer)) and scope_verdict(me.conf, who[1], p)[0]
 
     def handle(mid: str, peer: dict, msg_id: str, env: dict, age: float, interrupted: bool, t_won: float,
-               via: str | None = None) -> dict | None:
-        """One message taken by this identity: the item to hand over (logged first), or None when too slow."""
+               via: str | None = None, lapse: bool = False) -> dict | None:
+        """One message taken by this identity: the item to hand over (logged first), or None when too slow. `lapse`:
+        expired and disposable (stale_nature): archived unread, nothing done with it."""
         item = {"id": msg_id, "peer": peer["alias"], "peer_id": mid,
                 "box": box_kind(me), "profile": me.local.profile, **({"via": via} if via else {})}
         p = None
@@ -2949,6 +2969,10 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
                 status = "purged"
                 if kind not in ("ping", "pong", "notice", "ack", "revoke", "transport", "retire") and not peer.get("local_profile"):
                     purged_by_peer.setdefault(mid, []).append((msg_id, p.get("subject", "")))
+            elif lapse:
+                status = "lapsed"
+                what = "a message of the tool itself" if kind in TOOL_KINDS else "information"
+                item["reason"] = f"unread after {EXPIRE_S / 3600:g} h, and it asked for nothing ({what}): archived by the tool"
             elif kind == "ping":  # a wake-up call: answered at once by the tool, whatever the rights
                 status = "pinged"
                 pings.append((mid, peer, msg_id))
@@ -3139,9 +3163,16 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
                 continue  # a confined person's request: the daemon's, for that person's enclosure
             if age > RECEIPT_TTL_S:
                 continue  # trimmed by the housekeeping
+            lapse = False
             if select is None and age > EXPIRE_S and not e.get("taken"):
-                stale.append(msg_id)
-                continue
+                try:
+                    nature = stale_nature(open_envelope(me, peer, env)) if action == "deliver" else "keep"
+                except (ValueError, KeyError, TypeError):
+                    nature = "keep"
+                if nature == "keep":
+                    stale.append(msg_id)  # backlog: the user decides (process or purge), never handed over on its own
+                    continue
+                lapse = nature == "lapse"  # else the tool's bookkeeping: recorded below as if it had just arrived
             interrupted = False
             if seen.get(msg_id) in FINAL and not e.get("taken"):  # a copy sent again through another service: dropped
                 if gw.take(me, e["entry"], "duplicate").get("won"):
@@ -3158,7 +3189,7 @@ def fetch_new(me: Me, project: str, select: set[str] | None = None, action: str 
                 if not t.get("won"):
                     continue
                 env = t.get("env") or env
-            if (it := handle(mid, peer, msg_id, env, age, interrupted, time.monotonic(), via=gw.url)) is not None:
+            if (it := handle(mid, peer, msg_id, env, age, interrupted, time.monotonic(), via=gw.url, lapse=lapse)) is not None:
                 gw.done(me, [e["entry"]], {e["entry"]: it.get("status")})
 
     me.local.update("state.json", lambda st: st.setdefault("seen", {}).update(
@@ -3966,6 +3997,7 @@ TAGS = {"introduced": "INTRODUCED: a new session of this peer, trusted with the 
         "retired": "RETIRED: this session of the peer closed its box; write to its machine box (recorded, nothing to do)",
         "execute": "EXECUTE (peer allowed to have work done)", "ask": "ASK THE USER before acting",
         "archived": "ARCHIVED (shown on request)", "expired": f"EXPIRED unread after {EXPIRE_S / 3600:g} h: do not act on it",
+        "lapsed": f"LAPSED: unread after {EXPIRE_S / 3600:g} h and it asked for nothing; archived by the tool (nothing to do)",
         "refused": "REFUSED by the tool: outside what its sender's person reaches on this computer; never act on it",
         "granted": "GRANT: what that computer takes from this one (recorded, `peers` shows it)",
         "interrupted": "INTERRUPTED delivery, recovered: do not act on it without the user"}
@@ -3980,7 +4012,9 @@ def print_items(items: list[dict], as_json: bool, show_archived: bool = False) -
         print(json.dumps(items, ensure_ascii=False, indent=1))
         return
     hidden = 0
-    items = [i for i in items if i["status"] not in SILENT]
+    # on request (`inbox --all`), the information the tool archived unread at its expiry is shown too
+    lapsed_info = lambda i: show_archived and i["status"] == "lapsed" and (i.get("payload") or {}).get("kind") not in TOOL_KINDS
+    items = [i for i in items if i["status"] not in SILENT or lapsed_info(i)]
     for it in items:
         if it.get("box") == "channel":
             if it["status"] == "archived" and not show_archived:
@@ -9093,6 +9127,13 @@ def selftest() -> None:
     shut = person_clean({"rights": "execute", "confine": {"on": True, "env": ["OK_1", "bad name"], "minutes": 99999,
                                                           "memory": "x", "ssh_keys": ["~/.ssh/k"]}})
     assert confined(shut) and shut["confine"]["env"] == ["OK_1"] and shut["confine"]["minutes"] == CONFINE_MINUTES[1]
+    nat = lambda kind, **kw: stale_nature({"kind": kind, **kw})
+    assert [nat(k) for k in ("task", "request", "reply", "revoke", "answer")] == ["keep"] * 5
+    assert [nat(k) for k in ("introduce", "transport", "retire", "grant")] == ["apply"] * 4
+    assert [nat(k) for k in ("ping", "pong", "link", "notice", "ack", "info")] == ["lapse"] * 6
+    assert nat("info", reply_expected=True) == "keep"  # it asks for an answer: the user decides
+    assert nat("forward", forwarded={"original": {"kind": "task"}}) == "keep"
+    assert nat("forward", forwarded={"original": {"kind": "info"}}) == "lapse" and nat("forward") == "keep"
     assert shut["confine"]["memory"] == "ro" and grant_of(shut).get("confined") is True and "confined" not in grant_of(alex)
     assert confined_request(shut, {"kind": "task"}, "execute") and confined_request(shut, {"kind": "request"}, "ask")
     assert not confined_request(shut, {"kind": "task"}, "archive") and not confined_request(shut, {"kind": "grant"}, "execute")

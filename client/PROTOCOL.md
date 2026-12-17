@@ -455,7 +455,13 @@ On the sender's side, `mmbox sent` shows for each send whether it is **waiting**
 
 ### Backlog: older than 24 h
 
-A message that has stayed more than 24 h in the store (according to its write time on the server side, or that of its original storage for a forwarded message) is never delivered on its own. It stays in the store, and each listening session announces it once (`BACKLOG`). The user decides:
+A message that has stayed more than 24 h in the store (according to its write time on the server side, or that of its original storage for a forwarded message) is never delivered on its own. What becomes of it depends on what it is (`stale_nature`; on the service, where a box reads the envelopes that wait for it without taking them):
+
+- **It asks for something, or answers** (`task`, `request`, `reply`, an `info` that expects a reply, `revoke`, the user's `answer`): it stays in the store, and each listening session announces it once (`BACKLOG`). The user decides, below.
+- **The tool's own bookkeeping** (`introduce`, `transport`, `retire`, `grant`): a state that still holds. The first pass of a listener records it as if it had just arrived, whatever its age.
+- **Disposable** (`ping`, `pong`, `link`, `notice`, `ack`, and an `info` that expects no reply): a moment's signal, or information that asked for nothing. The first pass of a listener archives it unread (status `lapsed`, body kept in the local log, shown by `inbox --all`), hands it to no agent and announces nothing. A `forward` is what the message it carries is.
+
+So a box nobody listened to for a few days no longer greets its next session with the tool's own leftovers. For the backlog, the user decides:
 
 - `backlog list` shows what is waiting, without consuming anything (the message is decrypted for display, no acknowledgement is placed);
 - `backlog process` delivers the chosen messages, with their sender's rights and the `STALE` mention;
