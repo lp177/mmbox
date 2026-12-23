@@ -115,6 +115,11 @@ SLOW_RTT_MS = float(os.environ.get("MMBOX_SLOW_RTT_MS", "300"))  # a service thi
 START_SYNC_S = 20.0  # `start` waits this long at most for the other open sessions' links (the rest goes on meanwhile)
 # One request to a service, long polls aside: `start` lowers it (a slow VPN must not hold a session without listener)
 CALL_TIMEOUT = [float(os.environ.get("MMBOX_CALL_TIMEOUT_S", "40"))]
+# A one-shot `inbox` (no listener: someone waits for its answer) reads every box on every service in turn. There a
+# service that does not answer gets two tries, QUICK_CONNECT_S to connect, and is then left alone for QUICK_DOWN_S:
+# once per command, not once per box. The listener keeps its patient tries, which ride out a restart of the service.
+QUICK_READS = [False]
+QUICK_CONNECT_S, QUICK_DOWN_S = 5.0, 30.0
 SILENT = ("pinged", "pong", "link", "transport", "retired", "introduced", "granted", "refused", "confined", "lapsed",
           "ticketed")  # bookkeeping done by the tool itself: never
 # wakes the agent (an introduced session is trusted by the tool on its own: the agent would only read "nothing to do")
@@ -871,6 +876,12 @@ class Gateway:
         self.url = url.rstrip("/")
         self.skew = 0.0
         self._features, self._probed = None, 0.0
+        self._down = (0.0, "")
+
+    def down(self) -> str:
+        """Why this service did not answer a moment ago, in a command that does not wait for it; "" otherwise."""
+        at, why = self._down
+        return why if at and time.monotonic() - at < QUICK_DOWN_S else ""
 
     def features(self) -> set:
         """What this service carries beyond boxes (`chan`, `watch`, `hints`): asked once per process, and again every
@@ -887,10 +898,13 @@ class Gateway:
         return self._features or getattr(self, "_known", None) or set()
 
     def call(self, me: "Me", path: str, body: dict, soft: bool = False, timeout: float | None = None,
-             tries: int = 3):
+             tries: int = 3, read: bool = False):
         """One signed request, tried again (`tries` times in all) when the service is busy, the network fails,
-        the clock was just learnt or the service forgot this identity."""
+        the clock was just learnt or the service forgot this identity. `read`: it only reads a box (QUICK_READS)."""
         timeout = timeout or CALL_TIMEOUT[0]
+        quick = read and soft and QUICK_READS[0]
+        if quick and (why := self.down()):
+            return {"_error": 0, "error": why}
         raw = json.dumps(body, ensure_ascii=False).encode()
         for attempt in range(tries):
             ts, nonce = str(int(time.time() + self.skew)), secrets.token_hex(16)
@@ -898,7 +912,8 @@ class Gateway:
             headers = {"Content-Type": "application/json", "User-Agent": UA, "X-Mmbox-Id": me.id, "X-Mmbox-Ts": ts,
                        "X-Mmbox-Nonce": nonce, "X-Mmbox-Sig": b64e(me.sign.sign(msg))}
             try:
-                code, rh, data = http_request(self.url + "/v1" + path, "POST", raw, headers, timeout)
+                code, rh, data = http_request(self.url + "/v1" + path, "POST", raw, headers, timeout,
+                                              QUICK_CONNECT_S if quick else None)
                 self._clock(rh.get("Date"))
                 if code < 400:
                     return json.loads(data or b"{}")
@@ -919,9 +934,11 @@ class Gateway:
                     return {"_error": e.code, "error": why}
                 die(f"gateway {path}: HTTP {e.code} {why}")
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-                if attempt < tries - 1:
+                if attempt < (min(tries, 2) if quick else tries) - 1:
                     time.sleep(1 + attempt * 2)
                     continue
+                if quick:
+                    self._down = (time.monotonic(), str(getattr(e, "reason", e)))
                 if soft:
                     return {"_error": 0, "error": str(getattr(e, "reason", e))}
                 die(f"gateway {self.url}: {getattr(e, 'reason', e)}")
@@ -935,8 +952,11 @@ class Gateway:
                 pass
 
     def health(self) -> dict:
+        if QUICK_READS[0] and (why := self.down()):
+            return {"_error": 0, "error": why}
         try:
-            code, rh, data = http_request(self.url + "/v1/health", "GET", None, {"User-Agent": UA}, 10)
+            code, rh, data = http_request(self.url + "/v1/health", "GET", None, {"User-Agent": UA}, 10,
+                                          QUICK_CONNECT_S if QUICK_READS[0] else None)
             self._clock(rh.get("Date"))
             if code >= 400:
                 return {"_error": code, "error": f"HTTP {code}"}
@@ -958,7 +978,7 @@ class Gateway:
 
     def list(self, me: "Me", since: str = "0", block_ms: int = 0, soft: bool = False) -> dict:
         return self.call(me, "/list", {"box": me.id, "since": since, "block_ms": block_ms},
-                         timeout=CALL_TIMEOUT[0] + block_ms / 1000, soft=soft) or {}
+                         timeout=CALL_TIMEOUT[0] + block_ms / 1000, soft=soft, read=True) or {}
 
     def take(self, me: "Me", entry: str, purpose: str) -> dict:
         return self.call(me, "/take", {"box": me.id, "entry": entry, "purpose": purpose,
@@ -1023,7 +1043,7 @@ class Gateway:
         body = {"box": me.id, "since": since}
         if include_expired:
             body["include_expired"] = True
-        return self.call(me, "/chan/read", body, soft=True) or {}
+        return self.call(me, "/chan/read", body, soft=True, read=True) or {}
 
 
 _GATEWAYS: dict[str, Gateway] = {}
@@ -1032,10 +1052,11 @@ _POOL = threading.local()  # kept-alive connections, one set per thread: over a 
 _PROXIED = any(os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"))
 
 
-def http_request(url: str, method: str, body: bytes | None, headers: dict, timeout: float) -> tuple[int, dict, bytes]:
+def http_request(url: str, method: str, body: bytes | None, headers: dict, timeout: float,
+                 connect: float | None = None) -> tuple[int, dict, bytes]:
     """One HTTP request on a kept-alive connection of this thread (a new one when it was closed meanwhile):
     (status, headers, body). Behind a proxy (its environment variables), urllib as before. OSError on a network
-    failure, as urllib raises."""
+    failure, as urllib raises. `connect`: seconds to connect, when that must be shorter than `timeout`."""
     import http.client
     if _PROXIED or os.environ.get("MMBOX_NO_KEEPALIVE"):
         req = urllib.request.Request(url, data=body, method=method, headers=headers)
@@ -1061,6 +1082,10 @@ def http_request(url: str, method: str, body: bytes | None, headers: dict, timeo
             pool[key] = conn
         try:
             conn.timeout = timeout
+            if conn.sock is None and connect:
+                conn.timeout = min(connect, timeout)
+                conn.connect()
+                conn.timeout = timeout
             if conn.sock is not None:
                 conn.sock.settimeout(timeout)
             conn.request(method, path, body=body, headers={**headers, "Connection": "keep-alive"})
@@ -4211,7 +4236,19 @@ def session_state(local: Local) -> dict:
     st = local.load("state.json", {}) or {}
     ls = [int(k) for k in (st.get("listeners") or {}) if pid_alive(int(k))]
     spid = st.get("session_pid")
-    return {"listening": ls, "session_pid": spid, "session_alive": pid_alive(int(spid)) if spid else None}
+    return {"listening": ls, "session_pid": spid, "session_alive": pid_alive(int(spid)) if spid else None,
+            "reads_itself": reads_itself(st)}
+
+
+def reads_itself(st: dict) -> bool:
+    """Whether a session without a listener reads its box regularly by itself (`inbox` on a schedule: a harness where a
+    background command holds the user's messages back): its last two reads are both younger than RELAY_BUSY_S."""
+    reads = [float(t) for t in st.get("inbox_reads") or []]
+    return len(reads) >= 2 and time.time() - min(reads[-2:]) < RELAY_BUSY_S
+
+
+def note_read(local: Local) -> None:
+    local.update("state.json", lambda st: st.__setitem__("inbox_reads", [*(st.get("inbox_reads") or [])[-1:], time.time()]))
 
 
 def listen_command(profile: str) -> str:
@@ -4531,10 +4568,12 @@ def relay(me: Me, project: str, ack_wait: float = ACK_WAIT_S, min_age: float | N
             say(f"RELAY: {y.label} answered; its messages stay with it")
             continue
         live = session_state(y.local)
-        if live["session_alive"]:  # its agent still runs (busy in a long command?): its recent messages wait for it
+        if live["session_alive"] or (live["session_alive"] is None and live["reads_itself"]):
+            # its agent still runs (busy in a long command?), or it reads its box on a schedule: its recent messages wait
             young = [w for w in waiting if w["age"] < RELAY_BUSY_S]
             if young:
-                say(f"RELAY: {y.label} did not answer but its agent process {live['session_pid']} runs: {len(young)} "
+                runs = f"its agent process {live['session_pid']} runs" if live["session_alive"] else "it reads its box regularly"
+                say(f"RELAY: {y.label} did not answer but {runs}: {len(young)} "
                     f"recent message(s) stay with it (forwarded once {RELAY_BUSY_S / 60:g} min old, or its agent gone)")
             waiting = [w for w in waiting if w["age"] >= RELAY_BUSY_S]
             if not waiting:
@@ -8847,6 +8886,8 @@ def cmd_inbox(a, local: Local):
         return
     project = me.project(a.project)
     items = []
+    QUICK_READS[0] = True
+    note_read(local)
     for box in boxes_of(me, a.box):
         items += fetch_new(box, project, announce=local)
     if a.box == "all":  # and the channels' posts this session has not seen yet
