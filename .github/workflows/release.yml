@@ -18,6 +18,7 @@ jobs:
         run: |
           python -m pip install --quiet cryptography spake2
           python client/mmbox.py selftest
+          python -m unittest discover -s tests -v
           python -m py_compile app/mmbox_console.py gateway/mmbox_gateway.py
       - name: Build
         run: |
