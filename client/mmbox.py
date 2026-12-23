@@ -8812,6 +8812,9 @@ def cmd_move(a, local: Local):
 
 
 def cmd_inbox(a, local: Local):
+    wanted = set(getattr(a, "ids", None) or [])
+    if wanted and not a.all:
+        die("--ids requires --all: it reads already verified local messages, not the service")
     me = Me(local)
     if a.all:  # consumed messages are no longer in the store: the local log keeps them
         items = []
@@ -8819,7 +8822,7 @@ def cmd_inbox(a, local: Local):
             peers = peers_load(box.local)
             handled = (box.local.load("state.json", {}) or {}).get("handled") or {}
             for e in box.local.log():
-                if e["dir"] != "in":
+                if e["dir"] != "in" or (wanted and e["id"] not in wanted):
                     continue
                 i = {"id": e["id"], "peer": peers.get(e["peer"], {}).get("alias", e["peer"]), "peer_id": e["peer"],
                      "status": e["status"], "payload": e.get("payload"), "reason": e.get("reason"), "at": e.get("at", ""),
@@ -8827,8 +8830,19 @@ def cmd_inbox(a, local: Local):
                      "relation": relation(host_facts(local), (e.get("payload") or {}).get("host"))}
                 if i["id"] in handled:
                     i["handled"] = handled[i["id"]]
+                if i["status"] == "forwarded":
+                    original = ((e.get("payload") or {}).get("forwarded") or {}).get("original") or {}
+                    sender = peers.get(original.get("from", ""))
+                    i["orig_rights"] = (rights_of(peers, sender) if sender else None) or "ask"
                 items.append(i)
-        items = sorted(items, key=lambda i: i["at"])[-a.n:]
+        items = sorted(items, key=lambda i: i["at"])
+        if wanted:
+            missing = wanted - {i["id"] for i in items}
+            if missing:
+                die("not in the selected local message logs: " + ", ".join(sorted(missing)) +
+                    "; check --box, or chan read --all for channel posts")
+        else:
+            items = items[-a.n:]
         print_items([i for i in items if i["payload"] or i["status"] == "rejected"], a.json, show_archived=True)
         return
     project = me.project(a.project)
@@ -10732,6 +10746,7 @@ def main():
     x.add_argument("--all", action="store_true", help="show the messages already consumed (local log), archived included")
     x.add_argument("--box", choices=("session", "machine", "project", "all"), default="all")
     x.add_argument("-n", type=int, default=50, help="with --all: how many")
+    x.add_argument("--ids", nargs="+", help="with --all: only these message ids across the selected boxes, ignoring -n")
     x.add_argument("--json", action="store_true")
     x.add_argument("--project")
     x = sub("show", cmd_show, "one message from the local log")
@@ -10994,6 +11009,8 @@ def main():
     sub("selftest", cmd_selftest, "offline check of the cryptography")
 
     a = p.parse_args()
+    if a.cmd == "inbox" and a.ids and not a.all:
+        p.error("inbox --ids requires --all (local history only)")
     apply_tuning()
     if getattr(a, "session", None):
         a.profile = a.session
