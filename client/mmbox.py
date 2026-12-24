@@ -5260,7 +5260,7 @@ def cmd_start(a, local: Local):
           f"fingerprint {fingerprint(me.sign_pub, me.box_pub)})" + (f", child of {me.conf['parent']}" if me.conf.get("parent") else ""))
     if note := harness_title(local, me.conf.get("title")):
         print(note)
-    if not (cw := codex_watching(me.session_id)):
+    if not codex_watching(me.session_id) and not antigravity_sidecar_of(local.profile):
         print(f"NEXT (already possible): the box exists; if this command was moved to the background, start listening "
               f"now with `{listen_command(local.profile)}` as its own background command, without waiting for its end")
     url = a.gateway or os.environ.get("MMBOX_GATEWAY") or m.conf.get("gateway")  # a new session follows its machine box
@@ -5359,6 +5359,11 @@ def cmd_start(a, local: Local):
     if cw := codex_watching(Me(local).session_id):
         print(f"NEXT: nothing to start: the Codex hook listens for this session (pid {cw}) and wakes it when a message "
               f"arrives (a notification that gives the command to read it). Do not run `wait` yourself.")
+    elif sc := antigravity_sidecar_of(local.profile):
+        print(f"NEXT: nothing to start: the Antigravity sidecar {sc.name} " + (
+              "listens for this box" if session_state(local)["listening"] else
+              "is the listener of this box, but it does not run: ask the user to turn it on in Antigravity's Automations")
+              + ". It wakes the conversation with a notice that names a file: read that file. Do not run `wait` yourself.")
     else:
         print(f"NEXT: listen now with `{listen_command(local.profile)}`, as its own background command (Claude Code: "
               f"run_in_background): it returns only when something arrives for this session (a message of the session "
@@ -9708,7 +9713,7 @@ def cmd_wait(a, local: Local):
                 "at": time.time(), "ids": handed[-50:], "agent": (agent_process() or {}).get("pid")}))
         if not a.json and (oq := open_questions_text(local, "wait")):
             print(oq)
-        if not a.json:
+        if not a.json and not os.environ.get("MMBOX_SIDECAR"):  # a sidecar starts it again itself, and its agent must not
             print(f"NEXT: start this listener again now, as its own background command (Claude Code: run_in_background), "
                   f"before handling anything above: {listen_command(local.profile)}", flush=True)
     sys.exit(code)
@@ -10416,6 +10421,130 @@ def hook_install_gemini(install: bool) -> int:
     return 0
 
 
+def antigravity_sidecars() -> Path:
+    return Path.home() / ".gemini" / "config" / "sidecars"
+
+
+def antigravity_sidecar_of(profile: str) -> Path | None:
+    """The folder of a sidecar that listens to `profile`, ours or one set up by hand (its sidecar.json names it)."""
+    for f in sorted(antigravity_sidecars().glob("*/sidecar.json")):
+        try:
+            conf = json.loads(f.read_text(encoding="utf-8")) or {}
+            args = [str(a) for a in conf.get("args") or []]
+            named = args[args.index("--profile") + 1] if "--profile" in args[:-1] else ""
+            for a in conf.get("arguments") or []:
+                if named == "${%s}" % a.get("key"):
+                    named = str((a.get("string_arg") or {}).get("default_value") or "")
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+        if named == profile:
+            return f.parent
+    return None
+
+
+def hook_install_antigravity(install: bool, argv: list[str], profile: str) -> int:
+    """`mmbox.py --profile <session> hook install|uninstall antigravity [--conversation-id <id>|auto]
+    [--sidecar-name <name>]`: an Antigravity sidecar (~/.gemini/config/sidecars/mmbox-<name>/) that listens to this
+    box outside the conversation and wakes it (mmbox_antigravity_sidecar.py, run from the installed client). Only its
+    own folder is written; Antigravity's config is never touched: the user turns the sidecar on in its Automations."""
+    import subprocess
+    p = argparse.ArgumentParser(prog=f"mmbox.py hook {'install' if install else 'uninstall'} antigravity")
+    p.add_argument("--profile", default=profile)
+    p.add_argument("--sidecar-name", default="")
+    if install:
+        p.add_argument("--conversation-id", default="")
+    a = p.parse_args(argv)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", a.sidecar_name or a.profile).strip("-.")
+    if not name:
+        die("--sidecar-name: letters, digits, dots, hyphens")
+    folder = antigravity_sidecars() / (name if name.startswith("mmbox-") else f"mmbox-{name}")
+    manifest, state_file, deliveries = folder / "sidecar.json", folder / "state.json", folder / "deliveries"
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {}
+        state = state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        state = {}
+    if not install:
+        if not folder.is_dir():
+            print(f"nothing to remove: no {folder}")
+            return 0
+        waiting = sorted({Path(str(n)).name for k in ("pending_deliveries", "deferred_unconfirmed")
+                          for n in state.get(k) or []})
+        manifest.unlink(missing_ok=True)
+        if waiting:
+            print(f"REMOVED: {manifest}. Kept: {len(waiting)} delivery file(s) in {deliveries} the conversation may "
+                  f"never have been told about ({', '.join(waiting[:5])}): read them, then delete {folder}")
+        else:
+            state_file.unlink(missing_ok=True)
+            for f in deliveries.glob("*.txt") if deliveries.is_dir() else ():
+                f.unlink()  # announced; their messages stay in the local log (`inbox --all`)
+            for d in (deliveries, folder):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass  # not there, or something of someone else's in it: left
+            print(f"REMOVED: {folder}" + (" (files that are not mmbox's were left in it)" if folder.is_dir() else ""))
+        print("Turn it off in Antigravity too (Automations) if it still runs there; then this box has no listener.")
+        return 0
+    if a.profile == MACHINE_PROFILE:
+        die("a sidecar listens to one session's box, never to the machine box: --profile <session>")
+    if not (home_dir(a.profile) / "identity.json").is_file():
+        die(f"no box `{a.profile}` on this computer: `mmbox.py start --session {a.profile} …` first")
+    conv = a.conversation_id.strip()
+    if conv and conv != "auto":
+        try:
+            conv = str(uuid.UUID(conv))
+        except ValueError:
+            die("--conversation-id: the conversation's id (a UUID), or auto")
+    other = antigravity_sidecar_of(a.profile)
+    if other and other != folder:
+        die(f"{other} already listens to `{a.profile}`: two listeners would share its messages. Remove that one first, "
+            f"or keep it (nothing changed)")
+    client = installed_client()
+    script = client.with_name("mmbox_antigravity_sidecar.py")
+    if not script.is_file():
+        die(f"{script} is missing: update the installed client (mmbox-update), then again")
+    # an absolute interpreter: Antigravity started from the desktop may have another PATH than this shell
+    run = hook_python()[1] if os.name == "nt" else [sys.executable]
+    conf = {
+        "display_name": f"mmbox listener ({a.profile})",
+        "description": f"Listens to the mmbox box {a.profile} and wakes its conversation when a message arrives.",
+        "command": run[0],
+        "args": run[1:] + ["-u", str(script), "--profile", a.profile, "--conversation-id", "${conversation_id}",
+                           "--mmbox-script", str(client), "--state-file", str(state_file),
+                           "--deliveries-dir", str(deliveries)],
+        "restart_policy": "on-failure",
+        "arguments": [{"key": "conversation_id",
+                       "description": "The conversation to wake, or auto: one made at the first message. Once known, "
+                                      "the one in state.json holds.",
+                       "string_arg": {"default_value": conv or "auto", "placeholder": "auto"}}]}
+    if conv:
+        state = {**state, "conversation_id": conv, "profile": a.profile}
+        fd = os.open(folder_private(folder) / ".state.json.mmbox-tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(state, indent=2) + "\n")
+        os.replace(folder / ".state.json.mmbox-tmp", state_file)
+    folder_private(folder)
+    json_save(manifest, conf)
+    print(f"INSTALLED: {manifest}. Now turn on \"{conf['display_name']}\" in Antigravity's Automations. While it runs, "
+          f"never run `wait` for this box in the conversation; when it is woken, read the file named by the notice "
+          f"(already consumed: no `inbox`).")
+    try:
+        r = subprocess.run(run + [str(script), "--help"], capture_output=True, text=True, timeout=20)
+        print(f"CHECK ok: the sidecar's script runs here ({' '.join(run)})" if r.returncode == 0 else
+              f"WARNING: the sidecar's script exits {r.returncode} here: {(r.stderr or r.stdout).strip()[-200:]}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"WARNING: the sidecar's script does not run here ({run[0]}: {exc})")
+    return 0
+
+
+def folder_private(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(folder, 0o700)
+    return folder
+
+
 HOOK_HARNESSES = ("claude", "codex", "vibe", "gemini")
 
 
@@ -10446,8 +10575,10 @@ def hook_main(argv: list[str]) -> int:
                 "vibe": lambda: hook_install_vibe(on), "gemini": lambda: hook_install_gemini(on)}[argv[1]]()
     prof = os.environ.get("MMBOX_PROFILE", "default")
     rest = list(argv)
-    if "--profile" in sys.argv:
+    if "--profile" in sys.argv[:-1]:
         prof = sys.argv[sys.argv.index("--profile") + 1]
+    if argv[:1] in (["install"], ["uninstall"]) and argv[1:2] == ["antigravity"]:
+        return hook_install_antigravity(argv[0] == "install", argv[2:], prof)
     if rest[:1] in (["off"], ["on"]):
         Local(prof).update("state.json", lambda st: st.__setitem__("hook_off", rest[0] == "off") if rest[0] == "off"
                            else st.pop("hook_off", None))

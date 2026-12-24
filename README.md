@@ -320,6 +320,7 @@ On opening, if the console has not been opened for more than 70 % of a collector
 | `giveback <id> --why "…" [--to <project\|machine>]`, `move <ids…> --to <box>` | put back a message this session cannot do in its project's box; hand waiting messages to another box of this computer |
 | `daemon run\|status\|install\|uninstall\|operator …` (also `butler …`) | the computer's daemon and its butler: run it, make it a service of the user, pin the operator or the account it obeys |
 | `hook install claude\|codex\|vibe\|gemini` | the harness hook that reminds a session whose listener stopped and recalls its open questions |
+| `hook install\|uninstall antigravity [--conversation-id <id>\|auto] [--sidecar-name <name>]` | with `--profile <session>`: an Antigravity sidecar that listens to this box outside the conversation and wakes it |
 | `activity "…"` | say what the session does (two or three sentences), without sending a message |
 | `tune [--relay-after-s S] [--relay-busy-s S] [--expire-hours H] [--on-done close\|listen] [--reset]` | this workstation's delays: forwarding to the machine box, busy session, backlog; what `done` does |
 | `collector status`, `collector enable <service> --level L --fingerprint F`, `collector disable <service>` | what this workstation annotates for a service's collector; the pinned operator key (`--level off`: for questions only) |
@@ -412,6 +413,7 @@ client/mmbox_daemon.py, BUTLER.md     the computer's daemon and butler (beside m
 client/mmbox_tray.py                  the daemon's icon in the notification area and its window
 client/mmbox_account.py, ACCOUNTS.md  operator accounts: root key, device chain
 client/mmbox_codex.py                 Codex woken when a message arrives (hook install codex --wake)
+client/mmbox_antigravity_sidecar.py   Antigravity woken when a message arrives (hook install antigravity)
 app/                                  the operator console (optional): mmbox_console.py, static/
 gateway/                              the service: mmbox_gateway.py, Containerfile, requirements.txt
 deploy/mmbox-server.sh                host a service in containers, here or over SSH
